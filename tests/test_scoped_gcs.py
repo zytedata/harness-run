@@ -23,14 +23,14 @@ def test_run_object_prefixes_cover_every_gcs_surface_of_a_turn():
     assert bucket == "out" and base == ""
     assert prefixes == [
         "invocation-secrets/sid-1-",
-        "session-config/sid-1.json",
-        "turn-config/sid-1-",
         "events/sid-1/",
         f"checkpoints/sessions/{csid}/",
         f"checkpoints/workspace/{csid}.tar.gz",
         f"checkpoints/codex-threads/{csid}/",
         "artifacts/sid-1/",
     ]
+    # The config records are the client's: the run's token must not reach them.
+    assert not any("session-config/" in p or "turn-config/" in p for p in prefixes)
     # A bucket URI with a prefix puts that prefix in front of every key.
     bucket, base, prefixes = scoped_gcs.run_object_prefixes("gs://out/team-a", "sid-1")
     assert base == "team-a/"
@@ -208,7 +208,7 @@ def test_mint_run_token_sends_sts_a_boundary_that_lists_only_the_transcript_pref
     form = urllib.parse.parse_qs(bodies[0].decode())
     assert form["subject_token"] == ["src-token"]
     rules = json.loads(urllib.parse.unquote(form["options"][0]))["accessBoundary"]["accessBoundaryRules"]
-    assert len(rules) == 8
+    assert len(rules) == 6
     listed = [
         r["availabilityCondition"]["expression"].split('objects/')[1].split('"')[0]
         for r in rules

@@ -155,7 +155,9 @@ def render_dockerfile(spec: AgentSpec, *, has_skills: bool) -> str:
         "    PYTHONDONTWRITEBYTECODE=1",
         f"WORKDIR {WORKSPACE_ROOT}",
         "EXPOSE 8080",
-        'CMD ["python", "-m", "harness_run.runtime.sandbox.worker"]',
+        # -P: keep the working directory (the agent-writable workspace) off the worker's
+        # import path; the toolkit is found through PYTHONPATH.
+        'CMD ["python", "-P", "-m", "harness_run.runtime.sandbox.worker"]',
         "",
     ]
     return "\n".join(lines)

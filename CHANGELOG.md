@@ -40,6 +40,14 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 ### Changed
 
+- **The sandbox worker no longer imports from its working directory.** The image started the
+  worker with `python -m` in the workspace root, which the agent can write, so a module written
+  there could be loaded by the worker. The image now starts it with `python -P`. Redeploy the
+  engine to pick this up. ([#19])
+- **The run's storage token no longer covers the session and turn config records.** The client
+  writes `session-config/` and `turn-config/` with its own credentials and the worker never
+  read them, so a turn can no longer change the config a re-attached session sends with its
+  next turn. ([#19])
 - **The Codex harness no longer gives the `OPENAI_API_KEY` to the CLI.** Codex keeps the key it
   is logged in with in `CODEX_HOME/auth.json`, which the agent's shell could read. Model calls
   now go through a local proxy the library runs for the turn: the key stays in the calling
@@ -57,9 +65,13 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
   the next `deploy`. ([#15])
 
 [#15]: https://github.com/zytedata/harness-run/pull/15
+[#19]: https://github.com/zytedata/harness-run/pull/19
 
 ### Backwards-incompatible
 
+- **`get_session()` on a sandbox engine accepts only ids `start_session()` issued.** Anything
+  that is not a canonical UUID now raises `ValueError`. Update notes: none if you pass back the
+  `session_id` of a session the library started; a hand-made id was never supported. ([#19])
 - `harness_run.skills.provision()` returns a `StagedSkills` (`names`, `sources`) instead of
   the list of staged skill names, so the names come back as `.names`. A caller that iterated the
   return value (`for name in provision(...)`) reads `provision(...).names` now. ([#11])

@@ -83,7 +83,9 @@ its shell is therefore what the turn itself brought along, and the library keeps
 
 - **Run-scoped GCS token.** The worker's GCS work (the event mirror, checkpoints, transcripts, artifacts)
   runs on a short-lived, downscoped token the client mints per turn — this bucket, only this run's object
-  prefixes (`runtime/sandbox/scoped_gcs.py`). Another run's records are unreachable with it. The client
+  prefixes (`runtime/sandbox/scoped_gcs.py`). Another run's records are unreachable with it, and so are
+  the session's own config records (`session-config/`, `turn-config/`): the client writes those with its
+  own credentials, so a turn cannot change what a later turn of its session is configured to run. The client
   refreshes it for turns longer than an hour through an object under the run's own prefix.
 - **Model token.** An hourly Vertex token for the predict-only model service account (above), served by
   the worker's loopback metadata server (`GCE_METADATA_HOST` in the agent's env points at it): model calls,
@@ -103,6 +105,10 @@ its shell is therefore what the turn itself brought along, and the library keeps
   were readable without the flag. The environment is the image's and never holds a turn's
   secrets, so this is defence in depth (verified live 2026-11-25, and re-checked by
   `make live-smoke`'s isolation check).
+- **Not the worker's imports.** The worker's working directory is the workspace root, which the agent
+  can write. The image starts the worker with `python -P`, so that directory is not on the worker's
+  import path and a module the agent writes there is not loaded by the worker (re-checked by
+  `make live-smoke`'s worker-imports check).
 
 Sandboxes are created per turn and deleted at its end, so nothing a run leaves behind survives into the
 next one; multi-turn continuity rides the checkpoint (a credential-scrubbed tar in your bucket). There is

@@ -63,7 +63,9 @@ def test_render_dockerfile_contract() -> None:
     assert "FROM python:3.12-slim-bookworm" in text
     assert "COPY skills /opt/toolkit/skills" in text
     assert "USER agent" in text and "EXPOSE 8080" in text
-    assert 'CMD ["python", "-m", "harness_run.runtime.sandbox.worker"]' in text
+    # -P keeps the agent-writable working directory off the worker's import path.
+    assert 'CMD ["python", "-P", "-m", "harness_run.runtime.sandbox.worker"]' in text
+    assert "WORKDIR /workspace" in text
     assert "HARNESS_RUN_BAKED_SPEC=/opt/toolkit/spec.json" in text
     assert "COPY skills" not in _image.render_dockerfile(_spec(), has_skills=False)
 

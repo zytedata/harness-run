@@ -32,7 +32,7 @@ def test_config_operations_use_explicit_credentials(monkeypatch):
     engine = _make_engine(FakeSandboxProvider(), output_bucket="gs://audit-bucket/prefix", credentials=explicit)
     session = backend.SandboxSession(engine, "audit")
     session._bind_config(SessionConfig(model="dummy"))
-    engine.get_session("reattach")._client_spec()
+    engine.get_session("0b6e1c5e-6a0f-4a5e-9d1b-3f1f6d1c2a01")._client_spec()
     assert len(seen) == 2 and all(credential is explicit for credential in seen)
 
 

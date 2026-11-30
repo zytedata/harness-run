@@ -2013,8 +2013,22 @@ class SandboxEngine:
         return session
 
     def get_session(self, session_id: str) -> SandboxSession:
-        """Re-attach to an existing session by id (poll / continue). Takes NO config on purpose."""
-        return self._sessions.get(session_id) or SandboxSession(self, session_id, config_resolved=False)
+        """Re-attach to an existing session by id (poll / continue). Takes NO config on purpose.
+
+        ``session_id`` must be an id :meth:`start_session` issued (a canonical UUID): the
+        run's storage token is scoped by object-name prefixes built from the id, and an
+        arbitrary id could be a prefix of another session's.
+        """
+        known = self._sessions.get(session_id)
+        if known is not None:
+            return known
+        try:
+            canonical = str(uuid.UUID(session_id))
+        except (ValueError, TypeError, AttributeError):
+            canonical = None
+        if canonical is None or canonical != session_id:
+            raise ValueError("session_id must be a session id issued by start_session (a canonical UUID)")
+        return SandboxSession(self, session_id, config_resolved=False)
 
     def list_sessions(self) -> list[dict]:
         """Sessions recorded under the output bucket (the event mirror), newest first.

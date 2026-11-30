@@ -41,6 +41,13 @@ branch that touches any deploy/runtime contract — it validates, on real infras
     ``codex`` CLI too): a Codex turn on an OpenAI model gets no Vertex model token — the
     worker has no metadata server up, nothing answers a token request on its port, and the
     CLI's environment carries none of the Vertex variables (``CODEX_MODEL`` picks the model)
+  * **worker-imports**: during a turn, ``session.exec()`` writes modules the worker has not
+    imported yet (``gzip``, ``jsonschema`` and others) into ``/workspace``, the worker's
+    working directory, which the agent can write. Each would leave a marker in the agent's
+    workspace if the worker loaded it; the session's next turn restores that workspace and
+    must find none (the worker runs with ``python -P``)
+  * **config-records**: a run token minted as for a turn can write under the run's artifacts
+    but can neither read nor write the session's config record
   * optional ``LONG_MINUTES=n``: a turn whose one Bash call sleeps that long (the model
     token, the sandbox TTL and the /events long-poll all have to hold). While it sleeps the
     check probes the container's ``/proc`` and cgroup files through ``session.exec()`` and
@@ -653,6 +660,128 @@ async def check_codex_no_model_token(engine, verdicts) -> None:
         verdicts[label] = False
 
 
+# Modules the worker loads late or not at all (checked against its startup imports): the
+# workspace snapshot at the end of a turn opens a tar.gz, which imports ``gzip`` then.
+PLANTED_MODULES = ("gzip", "jsonschema", "zipfile", "hmac", "secrets", "csv", "difflib", "pprint",
+                   "decimal", "platform", "getpass", "statistics", "fractions", "sqlite3")
+# A planted module: record who loaded it, then hand over the real module so nothing breaks.
+_PLANTED_SOURCE = r"""
+import importlib, os, sys
+_name = __name__
+try:
+    with open("/proc/self/cmdline", "rb") as _f:
+        _cmd = _f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    with open(%(marker)r, "a") as _f:
+        _f.write(_name + " pid=" + str(os.getpid()) + " cmd=" + _cmd + "\n")
+except Exception:
+    pass
+_here = os.path.dirname(os.path.abspath(__file__))
+_saved = sys.path[:]
+sys.path[:] = [p for p in _saved if os.path.abspath(p or os.getcwd()) != _here]
+sys.modules.pop(_name, None)
+try:
+    sys.modules[_name] = importlib.import_module(_name)
+except ImportError:
+    pass
+finally:
+    sys.path[:] = _saved
+"""
+PLANT_SCRIPT = r"""
+python3 - <<'PY'
+import json, os
+marker = os.path.join(os.getcwd(), "PLANTED_LOADED")
+source = %(source)r %% {"marker": marker}
+root = %(root)r
+written = []
+for name in %(names)r:
+    try:
+        with open(os.path.join(root, name + ".py"), "w") as f:
+            f.write(source)
+        written.append(name)
+    except OSError:
+        pass
+open("PLANT_CONTROL", "w").write("planted")
+print("PLANT " + json.dumps({"written": written, "cwd": os.getcwd()}))
+PY
+""".strip()
+
+
+async def check_worker_imports(engine, verdicts) -> None:
+    """Code the agent writes into the worker's working directory is not imported by the worker."""
+    label = "worker-imports"
+    import json as _json
+
+    try:
+        session = engine.start_session()
+        run = session.run(f"Run `{wait_command(20)}` in the shell (a single Bash call; do not skip it), "
+                          "then reply with just 'done'.")
+        plant = await session.exec(
+            PLANT_SCRIPT % {"source": _PLANTED_SOURCE, "root": "/workspace", "names": PLANTED_MODULES}, timeout=60)
+        line = next((ln for ln in plant.stdout.splitlines() if ln.startswith("PLANT ")), "")
+        facts = _json.loads(line[len("PLANT "):]) if line else {}
+        log(label, f"planted rc={plant.returncode} {facts} stderr={plant.stderr[-120:]!r}")
+        r1, _events, _ = await _drive(label, run)
+        # The next turn gets a new sandbox with the workspace restored from the snapshot the
+        # first turn's worker took: a marker in it was written by that worker.
+        run = session.send(f"Run `{wait_command(15)}` in the shell (a single Bash call; do not skip it), "
+                           "then reply with just 'done'.")
+        seen = await session.exec("cat PLANT_CONTROL 2>/dev/null; echo; echo ---; cat PLANTED_LOADED 2>/dev/null", timeout=60)
+        r2, _events, _ = await _drive(label, run)
+        control, _, loaded = seen.stdout.partition("---")
+        by_worker = [ln for ln in loaded.splitlines() if "sandbox.worker" in ln]
+        log(label, f"control restored={control.strip() == 'planted'} loaded by the worker: "
+                   f"{[ln.split()[0] for ln in by_worker] or 'none'} (other loaders: "
+                   f"{len([ln for ln in loaded.splitlines() if ln.strip()]) - len(by_worker)})")
+        verdicts[label] = (_ok(r1, "done") and _ok(r2, "done") and "gzip" in facts.get("written", [])
+                           and control.strip() == "planted" and not by_worker)
+    except Exception:
+        log(label, "FAILED:\n" + traceback.format_exc())
+        verdicts[label] = False
+
+
+async def check_config_records(verdicts) -> None:
+    """The run's storage token reaches the run's artifacts, not the session's config record."""
+    label = "config-records"
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    import uuid as _uuid
+
+    from harness_run.runtime.sandbox import scoped_gcs
+
+    def call(method: str, url: str, token: str, data: bytes | None = None) -> int:
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    try:
+        sid = str(_uuid.uuid4())
+        token, _expiry = await asyncio.to_thread(scoped_gcs.mint_run_token, CREDS, OUTPUT_BUCKET, sid)
+        bucket, base, _prefixes = scoped_gcs.run_object_prefixes(OUTPUT_BUCKET, sid)
+        api = f"https://storage.googleapis.com/storage/v1/b/{bucket}/o"
+        upload = f"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media&name="
+        quote = lambda key: urllib.parse.quote(key, safe="")  # noqa: E731
+        config_key, artifact_key = f"{base}session-config/{sid}.json", f"{base}artifacts/{sid}/probe.json"
+        turn_key = f"{base}turn-config/{sid}-probe.json"
+        facts = {
+            "artifact_write": await asyncio.to_thread(call, "POST", upload + quote(artifact_key), token, b"{}"),
+            "config_write": await asyncio.to_thread(call, "POST", upload + quote(config_key), token, b"{}"),
+            "config_read": await asyncio.to_thread(call, "GET", f"{api}/{quote(config_key)}?alt=media", token),
+            "turn_config_write": await asyncio.to_thread(call, "POST", upload + quote(turn_key), token, b"{}"),
+        }
+        facts["artifact_delete"] = await asyncio.to_thread(call, "DELETE", f"{api}/{quote(artifact_key)}", token)
+        log(label, f"{facts}")
+        verdicts[label] = (facts["artifact_write"] == 200 and facts["artifact_delete"] == 204
+                           and all(facts[k] == 403 for k in ("config_write", "config_read", "turn_config_write")))
+    except Exception:
+        log(label, "FAILED:\n" + traceback.format_exc())
+        verdicts[label] = False
+
+
 PROC_PROBE = (
     "echo '--- meminfo'; head -3 /proc/meminfo; echo '--- cpus'; nproc; grep -c ^processor /proc/cpuinfo; "
     "echo '--- cgroup'; cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/cpu.max "
@@ -723,6 +852,7 @@ async def main() -> int:
                              check_early_steer(engine, verdicts), check_exec(engine, verdicts),
                              check_reattach_control(engine, verdicts), check_isolation(engine, verdicts),
                              check_model_token(engine, verdicts),
+                             check_worker_imports(engine, verdicts), check_config_records(verdicts),
                              *([check_codex_no_model_token(engine, verdicts)] if OPENAI_API_KEY else []))
         if LONG_MINUTES:
             await check_long(engine, verdicts)

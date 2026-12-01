@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "harness-run"
-version = "0.4.0"
+version = "0.5.0"
 description = "Define and run remote/background coding agents (Claude Code, Codex) locally and in Gemini Enterprise Agent Platform sandboxes."
 readme = "README.md"
 requires-python = ">=3.12"

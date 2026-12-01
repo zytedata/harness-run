@@ -38,43 +38,7 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 ## Unreleased
 
-### Changed
-
-- **The sandbox worker no longer imports from its working directory.** The image started the
-  worker with `python -m` in the workspace root, which the agent can write, so a module written
-  there could be loaded by the worker. The image now starts it with `python -P`. Redeploy the
-  engine to pick this up. ([#19])
-- **The run's storage token no longer covers the session and turn config records.** The client
-  writes `session-config/` and `turn-config/` with its own credentials and the worker never
-  read them, so a turn can no longer change the config a re-attached session sends with its
-  next turn. ([#19])
-- **The Codex harness no longer gives the `OPENAI_API_KEY` to the CLI.** Codex keeps the key it
-  is logged in with in `CODEX_HOME/auth.json`, which the agent's shell could read. Model calls
-  now go through a local proxy the library runs for the turn: the key stays in the calling
-  process and Codex is logged in with a random per-run token that is useless once the turn ends.
-  The proxy serves only the endpoints Codex needs for a turn. A spec whose `codex_config` sets
-  `openai_base_url` or `model_provider` is left alone and logs in with the key as before.
-  Pass the key on every turn: a turn with no `OPENAI_API_KEY` now fails even when an earlier
-  turn of the same session had one. See
-  [Secrets and security](docs/secrets-and-security.md). ([#15])
-- **The sandbox worker marks itself non-dumpable at startup.** The worker holds the secrets a
-  turn does not give the agent, and the two run as the same user. The sandbox already refuses
-  the agent's shell the worker's memory (it may inspect only its own descendants); the flag
-  keeps that true without relying on the platform setting and also closes the worker's
-  `/proc/<pid>/environ` and `maps`. `/health` reports the flag as `dumpable`. Takes effect on
-  the next `deploy`. ([#15])
-- **A turn gets the Vertex model token only when its model call goes to Vertex.** On a Vertex
-  engine every turn used to be given the hourly model token and the Vertex environment,
-  including turns on the `codex` harness and on `openrouter/` models, which never use them.
-  The agent's shell could fetch that token and call Claude models on the project for up to an
-  hour. Now the client mints and refreshes the token only for a turn whose effective harness and
-  model call Claude through Vertex, and the worker drops one sent to any other turn. The worker
-  half takes effect on the next `deploy`; the client half as soon as the client is upgraded. See
-  [Secrets and security](docs/secrets-and-security.md). ([#18])
-
-[#15]: https://github.com/zytedata/harness-run/pull/15
-[#18]: https://github.com/zytedata/harness-run/pull/18
-[#19]: https://github.com/zytedata/harness-run/pull/19
+## 0.5.0 — 2026-12-01
 
 ### Backwards-incompatible
 
@@ -130,6 +94,37 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 ### Changed
 
+- **The sandbox worker no longer imports from its working directory.** The image started the
+  worker with `python -m` in the workspace root, which the agent can write, so a module written
+  there could be loaded by the worker. The image now starts it with `python -P`. Redeploy the
+  engine to pick this up. ([#19])
+- **The run's storage token no longer covers the session and turn config records.** The client
+  writes `session-config/` and `turn-config/` with its own credentials and the worker never
+  read them, so a turn can no longer change the config a re-attached session sends with its
+  next turn. ([#19])
+- **The Codex harness no longer gives the `OPENAI_API_KEY` to the CLI.** Codex keeps the key it
+  is logged in with in `CODEX_HOME/auth.json`, which the agent's shell could read. Model calls
+  now go through a local proxy the library runs for the turn: the key stays in the calling
+  process and Codex is logged in with a random per-run token that is useless once the turn ends.
+  The proxy serves only the endpoints Codex needs for a turn. A spec whose `codex_config` sets
+  `openai_base_url` or `model_provider` is left alone and logs in with the key as before.
+  Pass the key on every turn: a turn with no `OPENAI_API_KEY` now fails even when an earlier
+  turn of the same session had one. See
+  [Secrets and security](docs/secrets-and-security.md). ([#15])
+- **The sandbox worker marks itself non-dumpable at startup.** The worker holds the secrets a
+  turn does not give the agent, and the two run as the same user. The sandbox already refuses
+  the agent's shell the worker's memory (it may inspect only its own descendants); the flag
+  keeps that true without relying on the platform setting and also closes the worker's
+  `/proc/<pid>/environ` and `maps`. `/health` reports the flag as `dumpable`. Takes effect on
+  the next `deploy`. ([#15])
+- **A turn gets the Vertex model token only when its model call goes to Vertex.** On a Vertex
+  engine every turn used to be given the hourly model token and the Vertex environment,
+  including turns on the `codex` harness and on `openrouter/` models, which never use them.
+  The agent's shell could fetch that token and call Claude models on the project for up to an
+  hour. Now the client mints and refreshes the token only for a turn whose effective harness and
+  model call Claude through Vertex, and the worker drops one sent to any other turn. The worker
+  half takes effect on the next `deploy`; the client half as soon as the client is upgraded. See
+  [Secrets and security](docs/secrets-and-security.md). ([#18])
 - The bundled harness CLIs move to their current releases: `openai-codex` 0.170.0 (codex-cli
   0.170.0) and `claude-agent-sdk` 0.2.184 (Claude Code 2.1.327), in the `local` extra, the dev
   group and the sandbox image's requirements. These versions know the models released through
@@ -139,6 +134,9 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 [#6]: https://github.com/zytedata/harness-run/pull/6
 [#12]: https://github.com/zytedata/harness-run/pull/12
+[#15]: https://github.com/zytedata/harness-run/pull/15
+[#18]: https://github.com/zytedata/harness-run/pull/18
+[#19]: https://github.com/zytedata/harness-run/pull/19
 
 ### Fixed
 

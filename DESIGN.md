@@ -382,7 +382,9 @@ These are facts measured live. The library encodes them so consumers inherit the
   switches the stream to the mirror tail; a lost turn (gone or restarted) that left no terminal record
   ends the run with an explained `sandbox_unreachable` error result after a 30 s grace. A sandbox that
   only stops answering is asked again every `UNANSWERED_PROBE_S` (a minute) during the tail and ends the
-  run the same way once it turns out lost, or after `UNANSWERED_MAX_S` (ten minutes) without an answer. **A dispatch that no sandbox takes** (three attempts, moving on only from a sandbox
+  run the same way once it turns out lost, or after `UNANSWERED_MAX_S` (ten minutes) with neither an
+  answer nor a new mirror write (the resource samples land every 20 s, so a proxy outage alone does not
+  end a live turn). **A dispatch that no sandbox takes** (three attempts, moving on only from a sandbox
   that definitely never accepted the turn — gone before the call reached it, or refusing — and deleting it)
   ends the run with `dispatch_failed`. **A `/turn` call whose answer was lost** (proxy timeout, 5xx) may
   hide an acceptance — the worker answers as soon as the turn's thread runs — so it is settled with the

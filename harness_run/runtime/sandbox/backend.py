@@ -81,7 +81,9 @@ GONE_GRACE_S = 30.0
 # the sandbox again this often. A worker that answers without knowing the turn restarted (an
 # OOM kills the worker and the container comes back empty), and one that is gone is gone:
 # either ends the run after GONE_GRACE_S. One that keeps not answering for
-# UNANSWERED_MAX_S ends it too, instead of the mirror tail's hour.
+# UNANSWERED_MAX_S ends it too, instead of the mirror tail's hour; anything the worker writes
+# to the mirror meanwhile (its resource samples come every 20 s) counts as an answer, so a
+# proxy outage alone does not cut a live turn.
 UNANSWERED_PROBE_S = 60.0
 UNANSWERED_MAX_S = 600.0
 # Attempts to hand a turn to a sandbox: a sandbox that definitely never accepted the turn
@@ -215,7 +217,8 @@ async def _stream_turn(
     run with an explained error result after :data:`GONE_GRACE_S`, never by hanging. A
     sandbox that only stops answering is asked again every :data:`UNANSWERED_PROBE_S` while
     the mirror is tailed; the run ends the same way once it turns out lost, or after
-    :data:`UNANSWERED_MAX_S` without an answer (``mirror_max_wait_s`` bounds the tail).
+    :data:`UNANSWERED_MAX_S` with neither an answer nor a new mirror write from the turn
+    (``mirror_max_wait_s`` bounds the tail).
     """
     yielded = 0
     failures = 0
@@ -263,11 +266,19 @@ async def _stream_turn(
             return
 
     skip = yielded
+    # When the turn's mirror last showed something: the worker wrote it, so it is alive.
+    mirror_seen = [time.monotonic()]
+
+    def accept(ev: AgentEvent) -> bool:
+        mirror_seen[0] = time.monotonic()
+        return not is_sample(ev)
+
     tail = tail_stream(
-        events_uri, session_id, turn_id=turn_id, accept_event=lambda ev: not is_sample(ev),
+        events_uri, session_id, turn_id=turn_id, accept_event=accept,
         max_wait_s=GONE_GRACE_S if lost else mirror_max_wait_s, **store_kwargs,
     )
-    watch = None if lost else asyncio.ensure_future(_watch_unanswered(provider, sandbox, turn_id))
+    watch = None if lost else asyncio.ensure_future(
+        _watch_unanswered(provider, sandbox, turn_id, mirror_seen))
     loop = asyncio.get_running_loop()
     grace_until: float | None = None
     nxt: asyncio.Future = asyncio.ensure_future(tail.__anext__())
@@ -311,19 +322,21 @@ async def _stream_turn(
                     "this way) and its event mirror holds no terminal result",
             "restarted": "the sandbox's worker restarted and no longer knows the turn (an OOM "
                          "shows up this way) and its event mirror holds no terminal result",
-            "unanswered": f"the sandbox stopped answering for {UNANSWERED_MAX_S:.0f} s and its "
-                          "event mirror holds no terminal result",
+            "unanswered": f"the sandbox stopped answering for {UNANSWERED_MAX_S / 60:g} min "
+                          "and its event mirror holds no terminal result",
         }.get(lost or "", "the sandbox stopped answering and its event mirror never showed a "
                           "terminal result"),
         session_id, "sandbox_unreachable",
     )
 
 
-async def _watch_unanswered(provider: SandboxProvider, sandbox: str, turn_id: str) -> str:
+async def _watch_unanswered(provider: SandboxProvider, sandbox: str, turn_id: str,
+                            mirror_seen: list[float]) -> str:
     """Ask a sandbox that stopped answering about the turn every :data:`UNANSWERED_PROBE_S`;
-    returns once the turn is known lost (``"gone"``, ``"restarted"``) or the sandbox has not
-    answered for :data:`UNANSWERED_MAX_S` (``"unanswered"``). An answer that knows the turn
-    only restarts the clock: the mirror tail goes on delivering."""
+    returns once the turn is known lost (``"gone"``, ``"restarted"``) or the sandbox has shown
+    no sign of life for :data:`UNANSWERED_MAX_S` (``"unanswered"``). An answer that knows the
+    turn, or a new mirror write (``mirror_seen[0]``, its monotonic time), only restarts the
+    clock: the mirror tail goes on delivering."""
     last_answer = time.monotonic()
     while True:
         await asyncio.sleep(UNANSWERED_PROBE_S)
@@ -337,7 +350,7 @@ async def _watch_unanswered(provider: SandboxProvider, sandbox: str, turn_id: st
         except SandboxGone:
             return "gone"
         except Exception:  # noqa: BLE001 — still not answering
-            if time.monotonic() - last_answer >= UNANSWERED_MAX_S:
+            if time.monotonic() - max(last_answer, mirror_seen[0]) >= UNANSWERED_MAX_S:
                 return "unanswered"
             continue
         if not resp.get("ok"):

@@ -77,6 +77,13 @@ DIRECT_RETRY_SLEEP_S = 1.0
 # When the sandbox is gone, how long the mirror is given to show a terminal result the
 # worker may have flushed just before dying.
 GONE_GRACE_S = 30.0
+# While the stream tails the mirror because the sandbox stopped answering (not gone), it asks
+# the sandbox again this often. A worker that answers without knowing the turn restarted (an
+# OOM kills the worker and the container comes back empty), and one that is gone is gone:
+# either ends the run after GONE_GRACE_S. One that keeps not answering for
+# UNANSWERED_MAX_S ends it too, instead of the mirror tail's hour.
+UNANSWERED_PROBE_S = 60.0
+UNANSWERED_MAX_S = 600.0
 # Attempts to hand a turn to a sandbox: a sandbox that definitely never accepted the turn
 # (gone, or refusing) is dropped and another claimed. A ``/turn`` call whose answer was lost
 # is instead settled with THAT sandbox (``SandboxSession._reconcile``): the worker's acceptance
@@ -200,15 +207,19 @@ async def _stream_turn(
 
     Direct first: one call per event batch, held by the worker until something new exists
     (an event is seen within one proxy round trip of its emission). When the sandbox is
-    gone (:class:`SandboxGone`) or the proxy fails :data:`DIRECT_MAX_FAILURES` times in a
-    row, the stream switches to the GCS mirror tail — skipping the events already
-    delivered — and ends with the mirror's terminal result. A sandbox that is gone and
-    left no terminal record ends the run with an explained error result after
-    :data:`GONE_GRACE_S`, never by hanging.
+    gone (:class:`SandboxGone`), its worker no longer knows the turn (it restarted: an OOM
+    looks like this when the container comes back), or the proxy fails
+    :data:`DIRECT_MAX_FAILURES` times in a row, the stream switches to the GCS mirror tail —
+    skipping the events already delivered — and ends with the mirror's terminal result.
+    A turn that is lost (gone, or unknown to its worker) and left no terminal record ends the
+    run with an explained error result after :data:`GONE_GRACE_S`, never by hanging. A
+    sandbox that only stops answering is asked again every :data:`UNANSWERED_PROBE_S` while
+    the mirror is tailed; the run ends the same way once it turns out lost, or after
+    :data:`UNANSWERED_MAX_S` without an answer (``mirror_max_wait_s`` bounds the tail).
     """
     yielded = 0
     failures = 0
-    gone = False
+    lost: str | None = None  # "gone" | "restarted" once the turn is known to be lost
     while True:
         try:
             resp = await asyncio.to_thread(
@@ -217,7 +228,7 @@ async def _stream_turn(
                 timeout_s=EVENTS_CALL_TIMEOUT_S,
             )
         except SandboxGone:
-            gone = True
+            lost = "gone"
             break
         except Exception:  # noqa: BLE001 — proxy/platform blip: retry, then fall back
             failures += 1
@@ -227,7 +238,11 @@ async def _stream_turn(
             continue
         failures = 0
         if not resp.get("ok"):
-            break  # the worker does not know the turn (restarted?): the mirror decides
+            # The worker answers but does not know the turn: it restarted and the turn died
+            # with it. The mirror may still hold a result flushed just before; nothing more
+            # will come.
+            lost = "restarted"
+            break
         for line in resp.get("events") or []:
             yielded += 1
             try:
@@ -248,25 +263,86 @@ async def _stream_turn(
             return
 
     skip = yielded
-    async for event in tail_stream(
+    tail = tail_stream(
         events_uri, session_id, turn_id=turn_id, accept_event=lambda ev: not is_sample(ev),
-        max_wait_s=GONE_GRACE_S if gone else mirror_max_wait_s, **store_kwargs,
-    ):
-        if skip:
-            skip -= 1
-            continue
-        yield event
-        if event.kind == "result":
-            return
+        max_wait_s=GONE_GRACE_S if lost else mirror_max_wait_s, **store_kwargs,
+    )
+    watch = None if lost else asyncio.ensure_future(_watch_unanswered(provider, sandbox, turn_id))
+    loop = asyncio.get_running_loop()
+    grace_until: float | None = None
+    nxt: asyncio.Future = asyncio.ensure_future(tail.__anext__())
+    try:
+        while True:
+            waiting: set[asyncio.Future] = {nxt}
+            if watch is not None and grace_until is None:
+                waiting.add(watch)
+            timeout = None if grace_until is None else max(0.0, grace_until - loop.time())
+            done, _ = await asyncio.wait(waiting, timeout=timeout,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if watch is not None and watch in done and grace_until is None:
+                lost = watch.result()
+                grace_until = loop.time() + GONE_GRACE_S
+            if nxt in done:
+                try:
+                    event = nxt.result()
+                except StopAsyncIteration:
+                    break
+                nxt = asyncio.ensure_future(tail.__anext__())
+                if skip:
+                    skip -= 1
+                    continue
+                yield event
+                if event.kind == "result":
+                    return
+            elif grace_until is not None and loop.time() >= grace_until:
+                break
+    finally:
+        for task in (nxt, watch):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:  # noqa: BLE001 — cancelled, or the tail's own end
+                    pass
+        await tail.aclose()
     yield _synthetic_result(
-        (
-            "the sandbox is gone (deleted, TTL-expired or crashed — an OOM shows up this way) "
-            "and its event mirror holds no terminal result"
-            if gone else
-            "the sandbox stopped answering and its event mirror never showed a terminal result"
-        ),
+        {
+            "gone": "the sandbox is gone (deleted, TTL-expired or crashed — an OOM shows up "
+                    "this way) and its event mirror holds no terminal result",
+            "restarted": "the sandbox's worker restarted and no longer knows the turn (an OOM "
+                         "shows up this way) and its event mirror holds no terminal result",
+            "unanswered": f"the sandbox stopped answering for {UNANSWERED_MAX_S:.0f} s and its "
+                          "event mirror holds no terminal result",
+        }.get(lost or "", "the sandbox stopped answering and its event mirror never showed a "
+                          "terminal result"),
         session_id, "sandbox_unreachable",
     )
+
+
+async def _watch_unanswered(provider: SandboxProvider, sandbox: str, turn_id: str) -> str:
+    """Ask a sandbox that stopped answering about the turn every :data:`UNANSWERED_PROBE_S`;
+    returns once the turn is known lost (``"gone"``, ``"restarted"``) or the sandbox has not
+    answered for :data:`UNANSWERED_MAX_S` (``"unanswered"``). An answer that knows the turn
+    only restarts the clock: the mirror tail goes on delivering."""
+    last_answer = time.monotonic()
+    while True:
+        await asyncio.sleep(UNANSWERED_PROBE_S)
+        try:
+            resp = await asyncio.to_thread(
+                provider.call, sandbox, "/events",
+                # past any event the turn can have: asks whether the worker knows the turn
+                {"turn_id": turn_id, "since": 2**31, "wait": 0},
+                timeout_s=TURN_CALL_TIMEOUT_S,
+            )
+        except SandboxGone:
+            return "gone"
+        except Exception:  # noqa: BLE001 — still not answering
+            if time.monotonic() - last_answer >= UNANSWERED_MAX_S:
+                return "unanswered"
+            continue
+        if not resp.get("ok"):
+            return "restarted"
+        last_answer = time.monotonic()
 
 
 # -- control plane -------------------------------------------------------------

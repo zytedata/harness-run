@@ -64,7 +64,9 @@ identity to ship telemetry with. What replaces them:
   objects back from any process. Large payloads survive (the mirror has no per-entry size cap; the live
   channel pages).
 - **A sandbox that dies** (OOM, TTL, deleted elsewhere) ends the run with an explained
-  `sandbox_unreachable` error result within ~30 s — never a hang, never a silent retry. Raise
+  `sandbox_unreachable` error result within ~30 s once the client knows it — the platform says the
+  sandbox is gone, or its worker answers without the turn (an OOM'd worker restarted) — and within
+  ten minutes when the sandbox only stops answering. Never a hang, never a silent retry. Raise
   `resource_limits` for agents whose turns build dependencies or import big projects (up to 8 vCPU;
   16 GiB verified).
 - **Cost** is reported per run as `result.cost_usd` as before.

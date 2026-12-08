@@ -150,6 +150,114 @@ def test_mirror_fallback_without_a_result_ends_with_an_explained_error(storage, 
     assert "stopped answering" in events[0].summary
 
 
+def test_a_restarted_worker_ends_the_run_after_the_grace_not_the_mirror_hour(storage):
+    # An OOM kills the worker; the container comes back and its worker knows no turn.
+    worker = ScriptedWorker()
+    provider, sandbox = _provider_with(worker)
+    worker.turns.append({"turn_id": TURN})
+    write(storage, [event("status", "turn_started")])  # partial mirror, no result
+    worker.restart()
+    events = asyncio.run(_collect(provider, sandbox, storage))  # mirror_max_wait_s: an hour
+    assert [e.kind for e in events] == ["status", "result"]
+    assert events[-1].raw["event"] == "sandbox_unreachable" and events[-1].raw["is_error"]
+    assert "restarted" in events[-1].summary
+
+
+def test_a_restarted_worker_still_lets_a_flushed_result_through(storage):
+    worker = ScriptedWorker()
+    provider, sandbox = _provider_with(worker)
+    worker.turns.append({"turn_id": TURN})
+    write(storage, [event("message", "last"), result_event("done")])
+    worker.restart()
+    events = asyncio.run(_collect(provider, sandbox, storage))
+    assert [e.summary for e in events] == ["last", "done"] and not events[-1].raw["is_error"]
+
+
+@pytest.fixture
+def quick_probes(monkeypatch):
+    monkeypatch.setattr(backend, "UNANSWERED_PROBE_S", 0.01)
+    monkeypatch.setattr(backend, "UNANSWERED_MAX_S", 0.2)
+
+
+def test_an_unanswering_sandbox_found_restarted_ends_the_run(storage, quick_probes):
+    worker = ScriptedWorker()
+    provider, sandbox = _provider_with(worker)
+    worker.turns.append({"turn_id": TURN})
+    provider.fail_next["/events"] = [RuntimeError("502")] * (backend.DIRECT_MAX_FAILURES + 2)
+    worker.restart()
+    events = asyncio.run(_collect(provider, sandbox, storage))
+    assert len(events) == 1 and events[0].raw["event"] == "sandbox_unreachable"
+    assert "restarted" in events[0].summary
+    probes = [c for c in provider.calls if c[1] == "/events"][backend.DIRECT_MAX_FAILURES:]
+    assert probes and probes[0][2]["wait"] == 0
+
+
+def test_an_unanswering_sandbox_found_gone_ends_the_run(storage, quick_probes):
+    worker = ScriptedWorker()
+    provider, sandbox = _provider_with(worker)
+    worker.turns.append({"turn_id": TURN})
+    provider.fail_next["/events"] = [RuntimeError("502")] * backend.DIRECT_MAX_FAILURES
+    provider.vanish(sandbox)
+    events = asyncio.run(_collect(provider, sandbox, storage))
+    assert len(events) == 1 and "gone" in events[0].summary
+
+
+def test_a_sandbox_that_never_answers_again_ends_the_run_after_the_bound(storage, quick_probes):
+    worker = ScriptedWorker()
+    provider, sandbox = _provider_with(worker)
+    worker.turns.append({"turn_id": TURN})
+    provider.fail_next["/events"] = [RuntimeError("502")] * 10_000
+    events = asyncio.run(asyncio.wait_for(_collect(provider, sandbox, storage), 5))
+    assert len(events) == 1 and events[0].raw["event"] == "sandbox_unreachable"
+    assert "stopped answering for" in events[0].summary
+
+
+def test_a_sandbox_that_answers_again_keeps_the_mirror_tail_going(storage, quick_probes):
+    # The proxy lost three polls; the probes then find the worker knows the turn, so the
+    # run is not cut at UNANSWERED_MAX_S and the result the mirror shows later arrives.
+    worker = ScriptedWorker()
+    provider, sandbox = _provider_with(worker)
+    worker.turns.append({"turn_id": TURN})
+    provider.fail_next["/events"] = [RuntimeError("502")] * backend.DIRECT_MAX_FAILURES
+
+    async def go():
+        async def later():
+            await asyncio.sleep(0.5)  # past UNANSWERED_MAX_S
+            write(storage, [event("message", "late"), result_event("done")])
+        writer = asyncio.ensure_future(later())
+        out = [e async for e in backend._stream_turn(
+            provider, sandbox, TURN, SID, events_uri=URI, store_kwargs={"store": storage})]
+        await writer
+        return out
+
+    events = asyncio.run(go())
+    assert [e.summary for e in events] == ["late", "done"]
+
+
+def test_mirror_writes_keep_a_turn_alive_through_a_proxy_outage(storage, quick_probes):
+    # The proxy never answers again, but the worker keeps writing its resource samples to
+    # the mirror: the turn is alive, so the run outlasts UNANSWERED_MAX_S and gets its result.
+    worker = ScriptedWorker()
+    provider, sandbox = _provider_with(worker)
+    worker.turns.append({"turn_id": TURN})
+    provider.fail_next["/events"] = [RuntimeError("502")] * 10_000
+
+    async def go():
+        async def worker_writes():
+            for i in range(25):  # 0.5 s of samples, past UNANSWERED_MAX_S (0.2 s)
+                await asyncio.sleep(0.02)
+                write(storage, [event("status", "resource_sample")], now_ms=2000 + i)
+            write(storage, [event("message", "late"), result_event("done")], now_ms=3000)
+        writer = asyncio.ensure_future(worker_writes())
+        out = [e async for e in backend._stream_turn(
+            provider, sandbox, TURN, SID, events_uri=URI, store_kwargs={"store": storage})]
+        await writer
+        return out
+
+    events = asyncio.run(asyncio.wait_for(go(), 5))
+    assert [e.summary for e in events] == ["late", "done"]
+
+
 def test_tail_stream_selects_the_turn_by_identity(storage):
     write(storage, [event("result", "old", turn_id="previous")], turn_id="previous", now_ms=900)
     write(storage, [event("message", "now"), result_event("done")])

@@ -54,6 +54,7 @@ class ScriptedWorker:
         self.error: str | None = None
         self.on_control = on_control
         self.auto = auto  # events emitted the moment a turn starts (then finish)
+        self.restarted = False  # ``restart()``: the worker came back without its turns
         self._cond = threading.Condition()
 
     def emit(self, *events: AgentEvent) -> None:
@@ -69,7 +70,16 @@ class ScriptedWorker:
             self.done, self.error = True, error
             self._cond.notify_all()
 
+    def restart(self) -> None:
+        """The worker process restarted (an OOM kill, the container coming back): it answers
+        again but knows no turn."""
+        with self._cond:
+            self.restarted = True
+            self._cond.notify_all()
+
     def handle(self, path: str, body: dict) -> dict:
+        if self.restarted and path in ("/events", "/control"):
+            return {"ok": False, "error": "unknown turn_id"}
         if path == "/health":
             return {"ok": True, "uptime_s": 1.0}
         if path == "/turn":

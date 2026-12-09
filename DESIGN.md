@@ -498,10 +498,16 @@ These are facts measured live. The library encodes them so consumers inherit the
   the resolved skills flat under `/opt/toolkit/skills` with their provenance record (none when the spec
   resolves skills at session start); the spec at `/opt/toolkit/spec.json`; a non-root
   `agent` user (uid 1000; the sandbox requires non-root); `/workspace`; the worker as `CMD` on port 8080.
-- **The tag is a content digest** of the whole build context, so an unchanged spec from an unchanged
-  toolkit skips the build (`docker manifest inspect`) and a deploy whose image and resources match the
-  newest template is a no-op. Docker CLI + a registry login are the deploy's prerequisites; the platform
-  does not build for us.
+- **The context's modes are normalized** (directories 0755, files 0644, or 0755 when owner-executable):
+  `COPY` keeps them, the worker runs as `agent` while root owns the files, and a deploying venv or context
+  made under a restrictive umask (077; uv's cache keeps a wheel unpacked that way for later venvs) would
+  otherwise give an image whose worker cannot import itself — which the platform reports only as a create
+  ending INTERNAL after many minutes. After the local build, before the push, the deploy runs the image as
+  its user to read every toolkit file and import the worker, so a broken image fails the deploy instead.
+- **The tag is a content digest** of the whole build context, file modes included, so an unchanged spec from
+  an unchanged toolkit skips the build (`docker manifest inspect`) and a deploy whose image and resources
+  match the newest template is a no-op. Docker CLI + a registry login are the deploy's prerequisites; the
+  platform does not build for us.
 - **Template**: the image, `ports=[8080]`, `resources` requests = limits = `resource_limits` (default
   4 CPU / 4 GiB; the platform refuses more than 8 vCPU; 16 GiB verified), `egress_control_config.internet_access`.
   `customContainerSpec` carries only `imageUri` — no command, args or env — so everything per run arrives

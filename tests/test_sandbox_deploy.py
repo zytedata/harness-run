@@ -102,6 +102,106 @@ def test_stage_build_context_is_complete_and_content_addressed(tmp_path: Path) -
     assert not (ctx2 / "skills").exists() and "COPY skills" not in (ctx2 / "Dockerfile").read_text()
 
 
+def _restricted_toolkit(tmp_path: Path, name: str) -> Path:
+    """A copy of the toolkit package as a 077 umask leaves it: files 0600, dirs 0700."""
+    import shutil
+
+    pkg = tmp_path / name / "harness_run"
+    shutil.copytree(_image._toolkit_package_dir(), pkg,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for path in [pkg, *pkg.rglob("*")]:
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    return pkg
+
+
+def test_a_context_staged_under_a_restrictive_umask_is_readable_by_the_image_user(
+        tmp_path: Path, monkeypatch) -> None:
+    import os
+    import stat
+
+    pkg = _restricted_toolkit(tmp_path, "tk")
+    (pkg / "tool.sh").write_text("#!/bin/sh\n")
+    (pkg / "tool.sh").chmod(0o700)
+    monkeypatch.setattr(_image, "_toolkit_package_dir", lambda: pkg)
+    src = tmp_path / "src"
+    old = os.umask(0o077)
+    try:
+        (src / "sk").mkdir(parents=True)
+        (src / "sk" / "SKILL.md").write_text("s")
+        ctx, _ = _image.stage_build_context(_spec(skills=(SkillSource.local(str(src)),)))
+    finally:
+        os.umask(old)
+    modes = {p.relative_to(ctx).as_posix(): stat.S_IMODE(p.stat().st_mode)
+             for p in [ctx, *ctx.rglob("*")]}
+    for rel, mode in modes.items():
+        if (ctx / rel).is_dir():
+            assert mode == 0o755, rel
+        elif rel == "harness_run/tool.sh":
+            assert mode == 0o755, rel
+        else:
+            assert mode == 0o644, rel
+    assert {"spec.json", "requirements.txt", "Dockerfile", "skills/sk/SKILL.md"} <= modes.keys()
+
+
+def test_the_image_tag_covers_modes_but_not_the_umask(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    restricted = _restricted_toolkit(tmp_path, "a")
+    open_pkg = tmp_path / "b" / "harness_run"
+    shutil.copytree(restricted, open_pkg)
+    for path in [open_pkg, *open_pkg.rglob("*")]:
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    monkeypatch.setattr(_image, "_toolkit_package_dir", lambda: restricted)
+    _, digest = _image.stage_build_context(_spec())
+    monkeypatch.setattr(_image, "_toolkit_package_dir", lambda: open_pkg)
+    _, same = _image.stage_build_context(_spec())
+    assert same == digest  # normalized: the installing umask does not change the image
+    (open_pkg / "__init__.py").chmod(0o755)
+    _, executable = _image.stage_build_context(_spec())
+    assert executable != digest  # a real mode difference is another image
+
+    import hashlib
+    ctx, _ = _image.stage_build_context(_spec())
+    before = hashlib.sha256()
+    _image._tree_digest(ctx, before)
+    (ctx / "spec.json").chmod(0o600)
+    after = hashlib.sha256()
+    _image._tree_digest(ctx, after)
+    assert before.hexdigest() != after.hexdigest()
+
+
+def test_build_and_push_refuses_an_image_whose_worker_cannot_start(monkeypatch, tmp_path) -> None:
+    calls: list[list[str]] = []
+
+    def run(cmd, capture=False):
+        calls.append(cmd)
+        failed = cmd[1] == "run"
+        return _image.subprocess.CompletedProcess(
+            cmd, 1 if failed else 0, "", "PermissionError: [Errno 13] harness_run/__init__.py")
+
+    monkeypatch.setattr(_image.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(_image, "_run", run)
+    with pytest.raises(RuntimeError, match="cannot start as agent .*PermissionError"):
+        _image.build_and_push(tmp_path, "r/x:1")
+    assert [c[1] for c in calls] == ["build", "run"]  # never pushed
+    check = calls[1]
+    assert "--entrypoint" in check and check[check.index("r/x:1") + 1:check.index("r/x:1") + 3] == ["-P", "-c"]
+    assert "--user" not in check  # as the image's own USER
+
+
+def test_build_and_push_checks_the_image_before_pushing(monkeypatch, tmp_path) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(_image.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(_image, "_run", lambda cmd, capture=False: calls.append(cmd[1])
+                        or _image.subprocess.CompletedProcess(cmd, 0, "", ""))
+    assert _image.build_and_push(tmp_path, "r/x:1") == "r/x:1"
+    assert calls == ["build", "run", "push"]
+
+
+def test_image_self_check_compiles() -> None:
+    compile(_image.IMAGE_SELF_CHECK, "<self-check>", "exec")
+
+
 def test_image_uri_and_default_repo() -> None:
     assert _image.default_image_repo("proj", "us-central1") == "us-central1-docker.pkg.dev/proj/harness-run"
     assert _image.image_uri("r/repo/", "My Agent_1", "abc") == "r/repo/harness-run-my-agent_1:abc"

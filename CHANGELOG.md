@@ -51,6 +51,9 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
   contents. Before the push, the deploy runs the new image once as its user and fails with
   the error when the worker cannot load. Every spec gets a new image tag with this release,
   so each engine's next deploy rebuilds once. Client-side: takes effect at the next deploy.
+  ([#22])
+
+[#22]: https://github.com/zytedata/harness-run/pull/22
 
 ## 0.5.0 — 2026-12-01
 

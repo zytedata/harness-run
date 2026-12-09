@@ -40,6 +40,17 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 ### Fixed
 
+- **A sandbox whose worker died mid-turn ends the run within minutes, not an hour.** When
+  an OOM kills the worker, the platform restarts its container, the sandbox answers again with
+  a worker that knows no turn, and the client tailed the event mirror for up to an hour
+  (`mirror_max_wait_s`) before giving up. Now a worker that answers without knowing the turn
+  ends the run like a gone sandbox: the mirror gets `GONE_GRACE_S` (30 s) to show a result
+  flushed just before, then the run ends with `sandbox_unreachable`, saying the worker
+  restarted. A sandbox that only stops answering is asked again every minute while the mirror
+  is tailed, and the run ends the same way once it turns out gone or restarted, or after ten
+  minutes with neither an answer nor a new write to its event mirror (the worker's resource
+  samples land every 20 s, so a proxy outage alone does not end a live turn). Client-side
+  only: takes effect when the client is upgraded, no redeploy needed. ([#21])
 - **`sandbox.deploy` builds a working image under a restrictive umask.** The build context kept
   the modes of the installed `harness_run` package and the umask of the deploying process, and
   the image's worker runs as a non-root user while root owns the copied files. Under umask 077
@@ -53,6 +64,7 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
   so each engine's next deploy rebuilds once. Client-side: takes effect at the next deploy.
   ([#22])
 
+[#21]: https://github.com/zytedata/harness-run/pull/21
 [#22]: https://github.com/zytedata/harness-run/pull/22
 
 ## 0.5.0 — 2026-12-01

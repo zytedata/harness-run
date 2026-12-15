@@ -361,8 +361,8 @@ These are facts measured live. The library encodes them so consumers inherit the
   the worker streams every surfaced event into small JSONL batch objects under `events/<sid>/` with the
   run-scoped token (~0.5 s cadence; a terminal `result` flushes immediately) — what `Session.history()`
   reads and the client's **fallback stream** when the sandbox stops answering (delivered events are
-  skipped; a sandbox that is gone and left no terminal record ends the run with an explained
-  `sandbox_unreachable` result after a 30 s grace).
+  skipped; a sandbox that is gone or whose worker restarted, and left no terminal record, ends the run
+  with an explained `sandbox_unreachable` result after a 30 s grace).
 - **No Cloud Logging, no Cloud Trace.** The sandbox has no logging identity, and one record is enough: the
   mirror holds every event of every turn, and the TESTING.md debugging recipes read it.
 - **CPU / memory come from inside the sandbox** (`resources.py`): the platform exposes nothing about a
@@ -372,24 +372,31 @@ These are facts measured live. The library encodes them so consumers inherit the
   rows; `Session.resource_samples()` reads them back, `history()` skips them unless asked), emits one
   visible **memory-pressure status event** the first time usage crosses the pressure fraction, and stamps
   the peak, the limit and the CPU time into the terminal result (`RunResult.resources`). An OOM shows up
-  as the worker going unreachable mid-turn, with the last sample at most one interval before death.
+  as the worker going unreachable mid-turn, or coming back without the turn, with the last sample at
+  most one interval before death.
 
 **Failure semantics (the client owns liveness; there are no platform retries)**
-- **A sandbox that stops answering** — the proxy fails `DIRECT_MAX_FAILURES` polls in a row, or the
-  platform says it is gone (TTL, OOM, deleted elsewhere) — switches the stream to the mirror tail; a gone
-  sandbox that left no terminal record ends the run with an explained `sandbox_unreachable` error result
-  after a 30 s grace. **A dispatch that no sandbox takes** (three attempts, moving on only from a sandbox
-  that definitely never accepted the turn — gone before the call reached it, or refusing — and deleting it)
-  ends the run with `dispatch_failed`. **A `/turn` call whose answer was lost** (proxy timeout, 5xx) may
-  hide an acceptance — the worker answers as soon as the turn's thread runs — so it is settled with the
-  *same* sandbox first: acceptance is idempotent per turn id, the worker re-acknowledges a turn it knows,
-  and only a definitive refusal moves on. When that sandbox cannot be asked any more (vanished, or silent
-  for `DISPATCH_RECONCILE_S`), the run ends with `dispatch_uncertain` naming the sandbox, which is deleted
-  (stopping whatever it started). Neither hangs, and a turn is never replayed on a second sandbox while the
-  first may be running it. **The terminal result is durable before it is visible**: the worker writes it
-  to the mirror (awaited, bounded) before serving it on `/events`, so the client deletes the sandbox only
-  once the record holds the result; when that write fails (dead run-scoped token, storage outage) the
-  live copy carries `mirror: "failed"` and the client writes the line itself, before the delete.
+- **A sandbox that stops answering** — the proxy fails `DIRECT_MAX_FAILURES` polls in a row, the platform
+  says it is gone (TTL, OOM, deleted elsewhere), or its worker answers without knowing the turn (it
+  restarted: an OOM usually looks like this, the platform bringing the container back empty) — switches
+  the stream to the mirror tail; a lost turn (gone or restarted) that left no terminal record ends the run
+  with an explained `sandbox_unreachable` error result after a 30 s grace. A sandbox that only stops
+  answering is asked again every `UNANSWERED_PROBE_S` (a minute) during the tail and ends the run the same
+  way once it turns out lost or done with the turn (a failed terminal mirror write), or after
+  `UNANSWERED_MAX_S` (ten minutes) with neither an answer nor a new mirror write (the resource samples
+  land every 20 s, so a proxy outage alone does not end a live turn). **A dispatch that no sandbox takes**
+  (three attempts, moving on only from a sandbox that definitely never accepted the turn — gone before the
+  call reached it, or refusing — and deleting it) ends the run with `dispatch_failed`. **A `/turn` call
+  whose answer was lost** (proxy timeout, 5xx) may hide an acceptance — the worker answers as soon as the
+  turn's thread runs — so it is settled with the *same* sandbox first: acceptance is idempotent per turn
+  id, the worker re-acknowledges a turn it knows, and only a definitive refusal moves on. When that
+  sandbox cannot be asked any more (vanished, or silent for `DISPATCH_RECONCILE_S`), the run ends with
+  `dispatch_uncertain` naming the sandbox, which is deleted (stopping whatever it started). Neither hangs,
+  and a turn is never replayed on a second sandbox while the first may be running it. **The terminal
+  result is durable before it is visible**: the worker writes it to the mirror (awaited, bounded) before
+  serving it on `/events`, so the client deletes the sandbox only once the record holds the result; when
+  that write fails (dead run-scoped token, storage outage) the live copy carries `mirror: "failed"` and
+  the client writes the line itself, before the delete.
 - **`interrupt()`** posts `stop` to `/control` and waits for the harness's normal end of turn (checkpoint,
   `INTERRUPTED` result); the fallback — no `control_ready` yet, or no answer within the timeout — cancels the
   driver and **deletes the sandbox**, which is the cancel (and stops the billing). A hand-over still in

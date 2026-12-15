@@ -207,12 +207,37 @@ def _toolkit_package_dir() -> Path:
     return Path(harness_run.__file__).resolve().parent
 
 
+def _normalize_modes(root: Path) -> None:
+    """Make the build context readable by the image's user, whatever the umask was.
+
+    ``COPY`` keeps the context's modes, and the worker runs as :data:`IMAGE_USER`, not as
+    the root that owns the copied files. A package installed, or a context staged, under a
+    restrictive umask (077) would land as 0600/0700 files the worker cannot import (it fails
+    at start, which the platform reports only as a create that ends INTERNAL after many
+    minutes). The installed package's modes are not ours to trust either: uv's cache keeps
+    a wheel unpacked under 077 and hands those modes to later venvs. So: directories 0755,
+    files 0644, or 0755 when the owner may execute them.
+    """
+    for path in [root, *root.rglob("*")]:
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            path.chmod(0o755)
+        else:
+            path.chmod(0o755 if path.stat().st_mode & 0o100 else 0o644)
+
+
 def _tree_digest(root: Path, hasher: Any) -> None:
-    """Feed every file under ``root`` (sorted, relative names + bytes) into ``hasher``."""
+    """Feed every file under ``root`` (sorted, relative names + modes + bytes) into
+    ``hasher``. The mode is part of the image: an image built from the same bytes with
+    other modes is another image (and one that predates :func:`_normalize_modes` may not
+    start at all), so it must not share a tag."""
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         if "__pycache__" in path.parts or path.suffix == ".pyc":
             continue
         hasher.update(str(path.relative_to(root)).encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(f"{path.stat().st_mode & 0o777:o}".encode())
         hasher.update(b"\0")
         hasher.update(path.read_bytes())
         hasher.update(b"\0")
@@ -223,8 +248,9 @@ def stage_build_context(spec: AgentSpec) -> tuple[Path, str]:
 
     The context holds ``Dockerfile``, ``requirements.txt``, ``spec.json``, the toolkit
     package (copied from this venv — the image runs THIS toolkit revision) and, when the
-    spec declares skills, the flat ``skills/`` dir. ``digest`` is a 16-hex content hash of
-    the whole context: the image tag.
+    spec declares skills, the flat ``skills/`` dir, every entry readable by the image's
+    user (:func:`_normalize_modes`). ``digest`` is a 16-hex content hash of the whole
+    context, modes included: the image tag.
     """
     stage = Path(tempfile.mkdtemp(prefix="harness-run-image-"))
     shutil.copytree(
@@ -237,6 +263,7 @@ def stage_build_context(spec: AgentSpec) -> tuple[Path, str]:
     (stage / "requirements.txt").write_text("\n".join(build_requirements(spec)) + "\n")
     (stage / "spec.json").write_text(json.dumps(spec.to_dict(), sort_keys=True, indent=1))
     (stage / "Dockerfile").write_text(render_dockerfile(spec, has_skills=has_skills))
+    _normalize_modes(stage)
     hasher = hashlib.sha256()
     _tree_digest(stage, hasher)
     return stage, hasher.hexdigest()[:16]
@@ -250,6 +277,18 @@ def image_uri(image_repo: str, spec_name: str, digest: str) -> str:
     if not slug.startswith("harness-run-"):
         slug = f"harness-run-{slug}"
     return f"{image_repo.rstrip('/')}/{slug}:{digest}"
+
+
+# Run in the built image as its user before the push: every toolkit file readable and the
+# worker importable, so an image the worker cannot start fails the deploy in seconds instead
+# of as a sandbox create that ends INTERNAL many minutes later.
+IMAGE_SELF_CHECK = (
+    "import os\n"
+    "def fail(e): raise e\n"
+    f"for d, _, fs in os.walk({TOOLKIT_DIR!r}, onerror=fail):\n"
+    "    for f in fs: open(os.path.join(d, f), 'rb').close()\n"
+    "import harness_run.runtime.sandbox.worker\n"
+)
 
 
 def _run(cmd: list[str], *, capture: bool = False) -> subprocess.CompletedProcess:
@@ -280,6 +319,15 @@ def build_and_push(context: Path, uri: str, *, log: Any = None) -> str:
                   "-t", uri, str(context)])
     if build.returncode != 0:
         raise RuntimeError(f"docker build failed (exit {build.returncode}) for {uri}")
+    if log:
+        log(f"checking that {IMAGE_USER} can load the worker in {uri}")
+    check = _run([DOCKER, "run", "--rm", "--platform", "linux/amd64", "--network", "none",
+                  "--entrypoint", "python", uri, "-P", "-c", IMAGE_SELF_CHECK], capture=True)
+    if check.returncode != 0:
+        raise RuntimeError(
+            f"the image {uri} was built but its worker cannot start as {IMAGE_USER} (not "
+            f"pushed): {(check.stderr or check.stdout or '').strip()[-800:]}"
+        )
     if log:
         log(f"pushing {uri}")
     push = _run([DOCKER, "push", uri])

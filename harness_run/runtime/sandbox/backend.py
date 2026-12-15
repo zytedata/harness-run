@@ -216,7 +216,7 @@ async def _stream_turn(
     A turn that is lost (gone, or unknown to its worker) and left no terminal record ends the
     run with an explained error result after :data:`GONE_GRACE_S`, never by hanging. A
     sandbox that only stops answering is asked again every :data:`UNANSWERED_PROBE_S` while
-    the mirror is tailed; the run ends the same way once it turns out lost, or after
+    the mirror is tailed; the run ends the same way once it turns out lost or done with the turn, or after
     :data:`UNANSWERED_MAX_S` with neither an answer nor a new mirror write from the turn
     (``mirror_max_wait_s`` bounds the tail).
     """
@@ -322,6 +322,8 @@ async def _stream_turn(
                     "this way) and its event mirror holds no terminal result",
             "restarted": "the sandbox's worker restarted and no longer knows the turn (an OOM "
                          "shows up this way) and its event mirror holds no terminal result",
+            "finished": "the turn ended on the worker but its event mirror holds no terminal "
+                        "result",
             "unanswered": f"the sandbox stopped answering for {UNANSWERED_MAX_S / 60:g} min "
                           "and its event mirror holds no terminal result",
         }.get(lost or "", "the sandbox stopped answering and its event mirror never showed a "
@@ -333,10 +335,12 @@ async def _stream_turn(
 async def _watch_unanswered(provider: SandboxProvider, sandbox: str, turn_id: str,
                             mirror_seen: list[float]) -> str:
     """Ask a sandbox that stopped answering about the turn every :data:`UNANSWERED_PROBE_S`;
-    returns once the turn is known lost (``"gone"``, ``"restarted"``) or the sandbox has shown
-    no sign of life for :data:`UNANSWERED_MAX_S` (``"unanswered"``). An answer that knows the
-    turn, or a new mirror write (``mirror_seen[0]``, its monotonic time), only restarts the
-    clock: the mirror tail goes on delivering."""
+    returns once the turn is known lost (``"gone"``, ``"restarted"``), the worker says it
+    finished (``"finished"``: the mirror then has the grace to show its result, which may never
+    come when the terminal mirror write failed), or the sandbox has shown no sign of life for
+    :data:`UNANSWERED_MAX_S` (``"unanswered"``). An answer that knows the still-running turn,
+    or a new mirror write (``mirror_seen[0]``, its monotonic time), only restarts the clock:
+    the mirror tail goes on delivering."""
     last_answer = time.monotonic()
     while True:
         await asyncio.sleep(UNANSWERED_PROBE_S)
@@ -355,6 +359,8 @@ async def _watch_unanswered(provider: SandboxProvider, sandbox: str, turn_id: st
             continue
         if not resp.get("ok"):
             return "restarted"
+        if resp.get("done"):  # since is past every event, so this is the turn's own end
+            return "finished"
         last_answer = time.monotonic()
 
 

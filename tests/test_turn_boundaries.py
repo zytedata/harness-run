@@ -234,6 +234,21 @@ def test_a_sandbox_that_answers_again_keeps_the_mirror_tail_going(storage, quick
     assert [e.summary for e in events] == ["late", "done"]
 
 
+def test_a_turn_that_finished_without_a_mirrored_result_ends_after_the_grace(storage, quick_probes):
+    # The proxy lost the stream; the probes then find the worker done with the turn, but the
+    # terminal mirror write never landed: the run ends after the grace, not the mirror hour.
+    worker = ScriptedWorker()
+    provider, sandbox = _provider_with(worker)
+    worker.turns.append({"turn_id": TURN})
+    provider.fail_next["/events"] = [RuntimeError("502")] * backend.DIRECT_MAX_FAILURES
+    write(storage, [event("message", "partial")])
+    worker.finish()
+    events = asyncio.run(asyncio.wait_for(_collect(provider, sandbox, storage), 5))
+    assert [e.kind for e in events] == ["message", "result"]
+    assert events[-1].raw["event"] == "sandbox_unreachable"
+    assert "ended on the worker" in events[-1].summary
+
+
 def test_mirror_writes_keep_a_turn_alive_through_a_proxy_outage(storage, quick_probes):
     # The proxy never answers again, but the worker keeps writing its resource samples to
     # the mirror: the turn is alive, so the run outlasts UNANSWERED_MAX_S and gets its result.

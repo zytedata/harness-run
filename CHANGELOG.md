@@ -38,6 +38,23 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 ## Unreleased
 
+### Fixed
+
+- **`sandbox.deploy` builds a working image under a restrictive umask.** The build context kept
+  the modes of the installed `harness_run` package and the umask of the deploying process, and
+  the image's worker runs as a non-root user while root owns the copied files. Under umask 077
+  (also inherited later through uv's cache, which keeps a wheel unpacked that way), the worker
+  could not import itself. Every sandbox create then ran for many minutes and ended with
+  *Error retrieving sandbox*. The build context is now world-readable (directories 0755,
+  files 0644, or 0755 when executable), and the image tag covers file modes, so the first
+  deploy after the upgrade builds a new image and cannot reuse a broken one with the same
+  contents. Before the push, the deploy runs the new image once as its user and fails with
+  the error when the worker cannot load. Every spec gets a new image tag with this release,
+  so each engine's next deploy rebuilds once. Client-side: takes effect at the next deploy.
+  ([#22])
+
+[#22]: https://github.com/zytedata/harness-run/pull/22
+
 ## 0.5.0 — 2026-12-01
 
 ### Backwards-incompatible

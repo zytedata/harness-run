@@ -38,6 +38,14 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 ## Unreleased
 
+### Changed
+
+- **A repo's `auth` token no longer appears in its `origin` URL.** A credential helper serves it
+  to git from a file inside `.git`, so `git remote -v`, `git config -l` and similar commands no
+  longer print the token into the agent's tool results. `git push` works as before, and the
+  token is still removed before a checkpoint snapshot. A workspace restored from an older
+  checkpoint gets the helper on resume. Nothing to update. ([#23])
+
 ### Fixed
 
 - **A sandbox whose worker died mid-turn ends the run within minutes, not an hour.** When an OOM
@@ -67,6 +75,7 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 [#21]: https://github.com/zytedata/harness-run/pull/21
 [#22]: https://github.com/zytedata/harness-run/pull/22
+[#23]: https://github.com/zytedata/harness-run/pull/23
 
 ## 0.5.0 — 2026-12-01
 

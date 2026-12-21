@@ -640,6 +640,6 @@ def test_after_detach_every_accessor_adopts_the_turn_back(tmp_path, monkeypatch,
     ([_started("t1", "projects/x/sandboxEnvironments/full")], ("projects/x/sandboxEnvironments/full", "t1", False)),
 ])
 def test_find_running_turn_reads_the_last_started_turn_without_a_result(monkeypatch, events, expected):
-    session = make_engine(FakeSandboxProvider()).get_session("old-sid")
+    session = make_engine(FakeSandboxProvider()).get_session("0b6e1c5e-6a0f-4a5e-9d1b-3f1f6d1c2a01")
     monkeypatch.setattr(backend.SandboxSession, "history", lambda self: list(events))
     assert session._find_running_turn() == expected

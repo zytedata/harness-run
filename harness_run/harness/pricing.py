@@ -54,12 +54,13 @@ OPENROUTER_CONTEXT_WINDOWS: dict[str, int] = {
 # table below.
 # The gemini-4 rows are the Gemini Developer API's Standard paid-tier prices, checked against
 # the official pricing page on 2026-11-19: output includes thinking tokens, caching is
-# implicit (the cached rate), and there are no long-context rates. Carbon and Argon double
-# from 2026-12-01 (to 4.00 / 0.20 / 20.00); these rows are the rates through 2026-11-30.
+# implicit (the cached rate), and there are no long-context rates. Carbon and Argon doubled
+# on 2026-12-01 (to 4.00 / 0.20 / 20.00); their rows were updated on 2026-12-21.
 _BUILTIN_PER_MTOK: dict[str, tuple[float, float, float]] = {
     "gemini-4-neon": (3.00, 0.15, 15.00),
-    "gemini-4-carbon": (2.00, 0.10, 10.00),
-    "gemini-4-argon": (2.00, 0.10, 10.00),
+    "gemini-4-carbon": (4.00, 0.20, 20.00),  # the rate since 2026-12-01
+    "gemini-4-argon": (4.00, 0.20, 20.00),  # deprecated: routed to Carbon at Carbon's rates since 2026-12-15
+    "gemini-helium": (1.50, 0.075, 7.50),  # official pricing page, read 2026-12-21
     "gemini-4-hydrogen": (1.50, 0.075, 7.50),
     "gpt-6.3-astra": (8.00, 0.40, 40.00),  # LiteLLM's rows, read 2026-12-21
     "gpt-6.2-astra": (8.00, 0.40, 40.00),

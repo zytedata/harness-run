@@ -61,6 +61,8 @@ _BUILTIN_PER_MTOK: dict[str, tuple[float, float, float]] = {
     "gemini-4-carbon": (2.00, 0.10, 10.00),
     "gemini-4-argon": (2.00, 0.10, 10.00),
     "gemini-4-hydrogen": (1.50, 0.075, 7.50),
+    "gpt-6.3-astra": (8.00, 0.40, 40.00),  # LiteLLM's rows, read 2026-12-21
+    "gpt-6.2-astra": (8.00, 0.40, 40.00),
     "gpt-6.2-sol": (2.00, 0.10, 10.00),
     "gpt-6.1-sol": (2.00, 0.10, 10.00),
     "gpt-6.1-terra": (1.00, 0.05, 5.00),
@@ -78,6 +80,8 @@ _BUILTIN_PER_MTOK: dict[str, tuple[float, float, float]] = {
 # with a 272K window, so their calls cannot reach it.
 _BUILTIN_LONG_CONTEXT_ABOVE = 272_000
 _BUILTIN_LONG_CONTEXT_PER_MTOK: dict[str, tuple[float, float, float]] = {
+    "gpt-6.3-astra": (16.00, 0.80, 60.00),
+    "gpt-6.2-astra": (16.00, 0.80, 60.00),
     "gpt-6.2-sol": (4.00, 0.20, 15.00),
     "gpt-6.1-sol": (4.00, 0.20, 15.00),
     "gpt-6.1-terra": (2.00, 0.10, 7.50),

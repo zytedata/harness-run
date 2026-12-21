@@ -36,7 +36,7 @@ CODEX_MODEL_AUTH_KEYS = ("OPENAI_API_KEY", OPENROUTER_KEY_ENV)
 def harness_consumed_secret_names(spec: AgentSpec) -> set[str]:
     """Secret names the *harness* consumes on the agent's behalf, so they stay OUT of its env.
 
-    A repo's ``auth`` token is embedded into ``origin`` (git uses it), a skill source's ``auth``
+    A repo's ``auth`` token is served to git by a credential helper, a skill source's ``auth``
     token authenticates its staging clone, and a GitHub MCP's token goes into the server's
     headers — none needs to be a plain environment variable the agent (or a prompt-injection)
     can read. The Codex binding additionally consumes its model-auth
@@ -303,8 +303,8 @@ def finalize_checkpoint(spec: AgentSpec, ctx: Any) -> AgentEvent | None:
     from ..integrations.git import scrub_repo_tokens
 
     try:
-        # Never persist push tokens to the checkpoint: strip them from every .git/config
-        # before archiving. resume re-embeds from the freshly supplied per-invocation secret.
+        # Never persist push tokens to the checkpoint: strip them from every .git dir before
+        # archiving. Resume restores them from the freshly supplied per-invocation secret.
         scrub_repo_tokens(str(ctx.workspace))
         key = snapshot(ctx.blobs, ctx.session_id, str(ctx.workspace))
         return AgentEvent(

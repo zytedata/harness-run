@@ -189,7 +189,7 @@ class LocalSession:
         On an idle session this resumes the conversation as a new turn. Conversation +
         workspace continuity requires ``spec.checkpoint=True``; without it this runs a fresh
         turn with no memory of the prior one. Pass ``secrets`` again (they are not persisted
-        across turns) so repo push auth is re-embedded on resume, and *hooks* again for the
+        across turns) so repo push auth is restored on resume, and *hooks* again for the
         same reason. ``config`` is a per-turn :class:`~harness_run.config.TurnConfig`;
         the SESSION config cannot change here (bound at ``start_session``).
 
@@ -505,7 +505,7 @@ class LocalEngine:
         skill_sources: list[dict] | None = None
         if restored:
             skill_sources = read_sources(ctx.workspace / skills_subdir(ctx.spec.harness))
-            # The snapshot was credential-scrubbed; re-embed push tokens from this turn's secrets.
+            # The snapshot was credential-scrubbed; restore push tokens from this turn's secrets.
             if ctx.spec.repos:
                 from ..integrations.git import reauth_repos
 

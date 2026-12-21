@@ -9,14 +9,15 @@ Two use cases share the same primitives:
   at runtime from the per-invocation ``secrets`` (never baked into the deployed engine —
   DESIGN.md §3.5), and configuring a commit identity so the agent can branch/commit/push.
 
-The token is embedded in the ``origin`` remote so the agent's ``git push`` works without
-handling credentials itself — acceptable because the job dir is isolated and ephemeral, and
-because the real defense is a *scoped* token, not hiding (the agent can read ``.git/config``).
-Injection is **host-aware**: GitHub uses ``x-access-token``, Bitbucket ``x-token-auth``, GitLab
-``oauth2`` (default ``x-access-token``). The token is redacted from any surfaced output, is not
-placed in the agent's environment, and is scrubbed from ``.git/config`` before a checkpoint
-snapshot (:func:`scrub_repo_tokens`) then re-embedded on resume (:func:`reauth_repos`). Uses
-stdlib ``subprocess``; no third-party import.
+The token is served to git by a credential helper (:func:`_install_credentials`) that reads it
+from a file inside ``.git``, so the agent's ``git push`` works without handling credentials
+itself, while ``origin`` stays credential-free and commands like ``git remote -v`` or
+``git config -l`` never print it. The agent can still read that file: the real defense is a
+*scoped* token, not hiding. Injection is **host-aware**: GitHub uses ``x-access-token``,
+Bitbucket ``x-token-auth``, GitLab ``oauth2`` (default ``x-access-token``). The token is
+redacted from clone errors, is not placed in the agent's environment, and is scrubbed from
+``.git`` before a checkpoint snapshot (:func:`scrub_repo_tokens`) then restored on resume
+(:func:`reauth_repos`). Uses stdlib ``subprocess``; no third-party import.
 """
 
 from __future__ import annotations
@@ -39,9 +40,23 @@ _DEFAULT_AUTH_USER = "x-access-token"
 # Strips any ``user[:pass]@`` userinfo from an https URL (redaction / credential scrubbing).
 _USERINFO_RE = re.compile(r"(https://)[^/@\s]+@")
 
+# File under the repository's common git dir holding the credential, in the format of the git
+# credential helper protocol. The helper that serves it is read-only: it ignores the ``store``
+# and ``erase`` actions, so a failed push cannot delete the token for the rest of the run.
+_CREDENTIAL_FILE = "harness-run-credential"
+_CREDENTIAL_HELPER = (
+    '!f() { test "$1" = get || return 0; '
+    'c="$(git rev-parse --git-common-dir)/' + _CREDENTIAL_FILE + '"; '
+    'test -f "$c" && cat "$c"; }; f'
+)
+
+
+def _host(url: str) -> str:
+    return url[len("https://"):].split("/", 1)[0]
+
 
 def _auth_user_for(url: str) -> str:
-    host = url[len("https://"):].split("/", 1)[0].lower()
+    host = _host(url).lower()
     for needle, user in _HOST_AUTH_USER:
         if needle in host:
             return user
@@ -60,6 +75,36 @@ def _auth_url(url: str, token: str, user: str | None = None) -> str:
         raise ValueError(f"only https git URLs supported for token auth, got: {url}")
     user = user or _auth_user_for(url)
     return f"https://{user}:{token}@{url[len('https://'):]}"
+
+
+def _credential(url: str, token: str, user: str | None) -> str:
+    """Return the credential file contents for *token* on *url* (see :func:`_auth_url`)."""
+    user = user or _auth_user_for(url)
+    if any(c in v for v in (user, token) for c in "\r\n\0"):
+        raise ValueError("git credentials must not contain newlines or NUL characters")
+    return f"username={user}\npassword={token}\n"
+
+
+def _install_credentials(repo_dir: Path, url: str, credential: str) -> None:
+    """Point ``origin`` at the credential-free *url* and serve *credential* through a helper.
+
+    The helper is scoped to the host of *url*, and an empty helper entry before it keeps
+    helpers from the system or global config (e.g. a developer's keychain) from answering
+    first.
+    """
+    def git(*args: str, check: bool = True) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=str(repo_dir), check=check, capture_output=True, text=True,
+        ).stdout.strip()
+
+    cred = Path(repo_dir, git("rev-parse", "--git-common-dir"), _CREDENTIAL_FILE)
+    cred.touch(mode=0o600)
+    cred.write_text(credential)
+    git("remote", "set-url", "origin", url)
+    key = f"credential.https://{_host(url)}.helper"
+    git("config", "--unset-all", key, check=False)  # exits 5 when unset
+    git("config", "--add", key, "")
+    git("config", "--add", key, _CREDENTIAL_HELPER)
 
 
 def redact(text: str, token: str | None) -> str:
@@ -88,9 +133,11 @@ def clone(
     If ``dest`` is ``None`` a fresh temp directory is created under the system temp. With
     ``ref`` the clone is shallow (``--depth 1``). No token is needed for public repos; pass
     ``token`` to inject host-aware token-authenticated HTTPS for private ones (``auth_user``
-    overrides the userinfo username). The token is redacted from any error message.
+    overrides the userinfo username). The token is redacted from any error message, and
+    after the clone it is served by a credential helper instead of being kept in ``origin``.
     """
     dest = Path(dest) if dest is not None else Path(tempfile.mkdtemp(prefix="rat-clone-"))
+    credential = _credential(url, token, auth_user) if token else None
     target = _auth_url(url, token, auth_user) if token else url
     cmd = ["git", "clone"]
     if ref:
@@ -105,6 +152,8 @@ def clone(
             proc = subprocess.run(
                 ["git", "checkout", "--detach", "-q", ref], cwd=str(dest), capture_output=True, text=True,
             )
+    if credential and (dest / ".git").is_dir():  # also when only the commit checkout failed
+        _install_credentials(dest, url, credential)
     if proc.returncode != 0:
         raise RuntimeError("git clone failed: " + redact(proc.stderr, token)[:500])
     return dest
@@ -139,7 +188,7 @@ def provision_repo(
     """
     repo_dir = Path(job_dir) / repo_name(repo_url)
     clone(repo_url, dest=repo_dir, token=token, auth_user=auth_user)
-    _set_commit_identity(repo_dir, user_name, user_email)  # embedded-token origin enables push
+    _set_commit_identity(repo_dir, user_name, user_email)
     return repo_dir
 
 
@@ -175,11 +224,11 @@ def provision_repos(
 
 
 def reauth_repos(job_dir: Path, repos, secrets: dict | None = None) -> list[str]:
-    """Re-embed push tokens into restored repos' ``origin`` (resume after a checkpoint).
+    """Restore push credentials into restored repos (resume after a checkpoint).
 
     Checkpoint snapshots are credential-scrubbed (:func:`scrub_repo_tokens`), so a restored
-    workspace has a tokenless ``origin``. On resume we re-embed the token from the freshly
-    supplied per-invocation ``secrets`` (host-aware) so the agent can push again. Repos without
+    workspace has no token. On resume we install the token from the freshly supplied
+    per-invocation ``secrets`` (host-aware) so the agent can push again. Repos without
     an ``auth`` secret, or whose dir is missing, are skipped. Returns the re-authed dir names.
     """
     if not repos:
@@ -193,25 +242,36 @@ def reauth_repos(job_dir: Path, repos, secrets: dict | None = None) -> list[str]
         dest = Path(job_dir) / repo_name(repo.url)
         if not (dest / ".git").is_dir():
             continue
-        authed = _auth_url(repo.url, token, getattr(repo, "auth_user", None))
-        subprocess.run(
-            ["git", "remote", "set-url", "origin", authed], cwd=str(dest), check=False,
+        _install_credentials(
+            dest, repo.url, _credential(repo.url, token, getattr(repo, "auth_user", None)),
         )
         names.append(dest.name)
     return names
 
 
 def scrub_repo_tokens(job_dir) -> int:
-    """Strip embedded credentials from every ``.git/config`` under ``job_dir`` in place.
+    """Strip credentials from every ``.git`` dir under ``job_dir`` in place.
 
-    Rewrites any ``https://<user>:<token>@host/...`` remote URL to ``https://host/...`` so a
-    checkpoint snapshot never captures a token. Returns the number of config files changed.
+    Deletes the credential helper's token file and rewrites any
+    ``https://<user>:<token>@host/...`` URL in ``.git/config`` to ``https://host/...``, so a
+    checkpoint snapshot never captures a token. Returns the number of ``.git`` dirs changed.
     Raises on an unreadable/unwritable config: callers must not archive a workspace
     whose credential scrub could not be completed. Idempotent on success. Error text
     deliberately excludes config contents, paths and underlying exception messages.
     """
     changed = 0
     for cfg in Path(job_dir).glob("**/.git/config"):
+        cred = cfg.with_name(_CREDENTIAL_FILE)
+        try:
+            cred.unlink()
+        except FileNotFoundError:
+            dirty = False
+        except OSError:
+            raise RuntimeError(
+                "Git credential scrub failed: credential could not be removed"
+            ) from None
+        else:
+            dirty = True
         try:
             text = cfg.read_text()
         except (OSError, UnicodeError):
@@ -220,7 +280,8 @@ def scrub_repo_tokens(job_dir) -> int:
         if scrubbed != text:
             try:
                 cfg.write_text(scrubbed)
-                changed += 1
+                dirty = True
             except (OSError, UnicodeError):
                 raise RuntimeError("Git credential scrub failed: config could not be written") from None
+        changed += dirty
     return changed

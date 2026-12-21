@@ -98,7 +98,7 @@ class Session(Protocol):
 
         **Idle** (e.g. after a ``needs_input`` pause): starts a new turn that resumes via
         checkpoint on a ready or fresh sandbox (DESIGN.md §3.7). Pass ``secrets`` again — they are not
-        persisted across turns, so repo push auth is re-embedded on resume. ``config`` is a
+        persisted across turns, so repo push auth is restored on resume. ``config`` is a
         per-turn :class:`~harness_run.config.TurnConfig`; the SESSION config cannot
         change here (bound at :meth:`Engine.start_session`, world snapshot-restored). *hooks*
         are per-turn like ``secrets`` (see :meth:`run`). ``interrupt`` is ignored.

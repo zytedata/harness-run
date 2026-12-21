@@ -18,13 +18,13 @@ result = await session.run(
 | Secret | Consumer | Placed in the agent's env? |
 |---|---|---|
 | the agent's own keys (`SERVICE_API_KEY`, …) | the agent's code/tools | **yes** — that's the point |
-| a repo's `auth=` token | embedded in `git` `origin` for clone/push | **no** |
+| a repo's `auth=` token | served to `git` by a credential helper for clone/push | **no** |
 | a `McpServer.github()` token (`GH_TOKEN`/`GITHUB_TOKEN`/`GH_PAT`) | injected into MCP request headers | **no** |
 | `OPENROUTER_API_KEY` | the local proxy, which is what calls OpenRouter | **no** — the CLI gets a per-run proxy token |
 | `OPENAI_API_KEY` (`codex` harness) | the local proxy, which is what calls the OpenAI API | **no** — the CLI gets a per-run proxy token |
 
 **The blast-radius model — the honest part.** A background agent can be steered by hostile input (a web page it
-reads, a file in a repo) into revealing whatever it can reach: environment variables, `.git/config`, a
+reads, a file in a repo) into revealing whatever it can reach: environment variables, a git credential file, a
 token it was handed. The library does **not** pretend to hide credentials from the agent. Instead it shrinks
 the blast radius:
 
@@ -71,8 +71,8 @@ A local run has no such protection, and a key taken from your shell environment 
 **In transit & at rest.** Secret values travel in exactly one place: the HTTPS body of the turn the client
 posts to the sandbox's worker through the platform's authenticated proxy. Nothing is persisted by the
 platform — no job input, no message queue, no staged object. The library **never** writes secret values to
-an `AgentEvent`, to the event mirror or to a checkpoint — push tokens are scrubbed from `.git/config` before
-a workspace snapshot and re-embedded on resume. Don't log the `secrets` dict yourself.
+an `AgentEvent`, to the event mirror or to a checkpoint — push tokens are removed from `.git` before
+a workspace snapshot and restored on resume. Don't log the `secrets` dict yourself.
 
 ### What the agent's shell can reach
 

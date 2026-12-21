@@ -95,8 +95,9 @@ in the public surface.
    `AgentSpec` carries no secrets at all — credentials are passed as a `name → value` map to `run`/`send`,
    scoped to that one turn (nothing baked, nothing shared across tenants). The values travel in the turn's
    HTTPS body to the worker and nowhere else: nothing is persisted by the platform or written to GCS. The
-   harness routes each secret to its consumer — a repo's `auth` token into git `origin`, a GitHub MCP token
-   into headers, the rest into the agent's env — and checkpoint snapshots are credential-scrubbed.
+   harness routes each secret to its consumer — a repo's `auth` token into a git credential helper, a
+   GitHub MCP token into headers, the rest into the agent's env — and checkpoint snapshots are
+   credential-scrubbed.
 6. **Encode the platform contracts as defaults, document the why.** The deploy path applies the known-good
    settings automatically (see §6) and every one is explained.
 7. **Interactive = checkpoint-and-resume, not a blocking call.** No long-lived `ask_human` tool. The agent

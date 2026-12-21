@@ -22,7 +22,7 @@ only way to say afterwards which skill version a run used.
 **Private sources.** A git source's ``auth`` names a per-invocation secret (``secrets``);
 the token authenticates the clone only. The clone itself is a temporary directory that
 is removed once the skill folders are copied out, so the token (which git keeps in the
-clone's ``.git/config``) never reaches the agent's workspace.
+clone's ``.git``) never reaches the agent's workspace.
 """
 
 from __future__ import annotations
@@ -151,7 +151,7 @@ def stage_sources(
                 what = f"{source.url}" + (f"@{source.ref}" if source.ref else "") + f" under {source.subdir}/"
                 names = _copy_skills(clone_dir / source.subdir, dest_root, provisioned, what)
             finally:
-                shutil.rmtree(clone_dir, ignore_errors=True)  # the clone's config holds the token
+                shutil.rmtree(clone_dir, ignore_errors=True)  # the clone's .git holds the token
             record.append({"kind": "git", "url": source.url, "ref": source.ref, "commit": commit,
                            "subdir": source.subdir, "skills": names})
         elif source.kind == "builtin":

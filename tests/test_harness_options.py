@@ -194,7 +194,7 @@ def test_harness_consumed_secrets_excluded_from_agent_env():
     )
     ctx = _ctx(spec, secrets={"BB_TOKEN": "t", "GH_TOKEN": "ghp_x", "SH_APIKEY": "k"})
     opts = ClaudeCodeHarness().build_options(spec, ctx)
-    assert "BB_TOKEN" not in opts.env  # repo auth -> embedded in origin, not the env
+    assert "BB_TOKEN" not in opts.env  # repo auth -> git credential helper, not the env
     assert "GH_TOKEN" not in opts.env  # github MCP -> header, not the env
     assert opts.env["SH_APIKEY"] == "k"  # the agent's own key is forwarded
     # ...but the consumers still receive their tokens (routed, not dropped).

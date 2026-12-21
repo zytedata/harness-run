@@ -237,17 +237,18 @@ result = await session.run(
 ```
 
 Each repo is cloned into the agent's cwd before the loop starts. When the `auth` secret is supplied, the
-clone is **authenticated and push-ready**: the token is embedded into `origin` as
-`https://<user>:<token>@host/...` and a commit identity is configured, so the agent can `git push`. The
-userinfo `<user>` defaults per host (`x-access-token` for GitHub, `x-token-auth` for Bitbucket access tokens,
-`oauth2` for GitLab); set `auth_user` for schemes that pair the token with a real account name — e.g. a
-Bitbucket **API token** (`https://<account>:<token>@bitbucket.org/...`). Without `auth` (or for a repo with no
-`auth`) the clone is read-only, which is fine for public repos. The push token is **not** placed in the agent's environment, and it is
-scrubbed from `.git/config` before any checkpoint snapshot (then re-embedded on resume from the freshly
-supplied secret). To let the agent open PRs, also add `McpServer.github()`.
+clone is **authenticated and push-ready**: a credential helper serves the token to `git` from a file
+inside `.git`, so `origin` stays credential-free, and a commit identity is configured, so the agent can
+`git push`. The username sent with the token defaults per host (`x-access-token` for GitHub, `x-token-auth`
+for Bitbucket access tokens, `oauth2` for GitLab); set `auth_user` for schemes that pair the token with a
+real account name — e.g. a Bitbucket **API token** (`https://<account>:<token>@bitbucket.org/...`). Without
+`auth` (or for a repo with no `auth`) the clone is read-only, which is fine for public repos. The push token
+is **not** placed in the agent's environment, and it is removed from `.git` before any checkpoint snapshot
+(then restored on resume from the freshly supplied secret). To let the agent open PRs, also add
+`McpServer.github()`.
 
 > **Push auth is reachable by the agent — scope it, don't rely on hiding it.** To `git push`, the token
-> must be usable by the agent (it can read `.git/config`). The real defense is a **scoped, short-lived**
+> must be usable by the agent (it can read the credential file). The real defense is a **scoped, short-lived**
 > credential — a GitHub App installation token limited to the target repo, a Bitbucket repository/workspace
 > access token — not a broad personal token. See [Secrets & security](secrets-and-security.md).
 

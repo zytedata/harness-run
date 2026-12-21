@@ -262,16 +262,16 @@ class RepoSource:
 
     Auth (for private repos / pushing) is a token *named* by ``auth`` and resolved from the
     per-invocation ``secrets`` passed to ``run``/``send`` — never carried here, never baked
-    into the deployed engine. The token is embedded into the clone's ``origin`` as
-    ``https://<user>:<token>@host/...`` so the agent can ``git push`` without handling it, and
-    is *not* placed in the agent's environment. The userinfo ``<user>`` defaults per host
+    into the deployed engine. A credential helper serves the token to git, so the agent can
+    ``git push`` without handling it while ``origin`` stays credential-free, and the token is
+    *not* placed in the agent's environment. The username sent with the token defaults per host
     (GitHub ``x-access-token``, Bitbucket ``x-token-auth``, GitLab ``oauth2``); set ``auth_user``
     for schemes that pair the token with a real account name — e.g. a Bitbucket **API token**,
     which clones as ``https://<account>:<token>@bitbucket.org/...``. Without ``auth`` (or if the
     caller doesn't supply that secret) the repo is cloned read-only, which is fine for public repos.
 
-    NB: to let the agent push, the token must be reachable by the agent (it can read
-    ``.git/config``); the defense is a *scoped, short-lived* token (e.g. a GitHub App
+    NB: to let the agent push, the token must be reachable by the agent (it can read the
+    credential file in ``.git``); the defense is a *scoped, short-lived* token (e.g. a GitHub App
     installation token), not hiding. See the README security section.
     """
 

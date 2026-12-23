@@ -231,7 +231,7 @@ _OR = "openrouter/moonshotai/kimi-k3"
 
 
 def test_openrouter_points_the_cli_at_openrouter():
-    spec = AgentSpec(harness="claude-code", name="a", model=_OR)
+    spec = AgentSpec(harness="claude-code", name="a", model=_OR, context_window=1_048_576)
     ctx = _ctx(spec, secrets={"OPENROUTER_API_KEY": "sk-or-1"})
     opts = ClaudeCodeHarness().build_options(spec, ctx)
 
@@ -249,8 +249,8 @@ def test_openrouter_points_the_cli_at_openrouter():
     assert opts.max_budget_usd is None
 
 
-def test_unlisted_openrouter_model_gets_no_context_window():
-    """An id the table does not carry still runs; the CLI then assumes its own 200k."""
+def test_openrouter_model_without_context_window_keeps_the_cli_default():
+    """No ``context_window``: the CLI assumes its own 200k for the unknown id."""
     spec = AgentSpec(harness="claude-code", name="a", model="openrouter/some-vendor/brand-new-model")
     opts = ClaudeCodeHarness().build_options(
         spec, _ctx(spec, secrets={"OPENROUTER_API_KEY": "sk-or-1"})

@@ -38,6 +38,27 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 ## Unreleased
 
+### Backwards-incompatible
+
+- **OpenRouter models no longer get a built-in context window.** `pricing.OPENROUTER_CONTEXT_WINDOWS`
+  is gone. It listed four models at 1,048,576 tokens, but only Claude Code used it: Codex caps
+  `model_context_window` at 272k for a model it does not know, so on Codex those models were
+  compacted at about 258k tokens all along. Every `openrouter/*` model now gets its harness's
+  default unless the caller sets the new `context_window`. **Update:** to keep the 1M window
+  for Kimi K3, GLM-5.3 or DeepSeek v4 on Claude Code, and to get it on Codex for the first time,
+  set `context_window=1_048_576` on the spec, session or turn. ([#24])
+
+### Added
+
+- **`context_window` for `openrouter/` models, on both harnesses.** On `AgentSpec`,
+  `SessionConfig` and `TurnConfig`. Claude Code gets it as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
+  Codex gets a model catalog entry that copies its own metadata for unknown models with only
+  the window changed, so the instructions and tools the model sees stay the same (a test
+  compares the request the pinned Codex binary sends with and without it). A
+  `model_context_window` in `codex_config` now works the same way for these models. See
+  [Context window](docs/openrouter.md#context-window). Takes effect on the engine, so a sandbox
+  engine needs a redeploy. ([#24])
+
 ### Fixed
 
 - **A sandbox whose worker died mid-turn ends the run within minutes, not an hour.** When an OOM
@@ -67,6 +88,7 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 [#21]: https://github.com/zytedata/harness-run/pull/21
 [#22]: https://github.com/zytedata/harness-run/pull/22
+[#24]: https://github.com/zytedata/harness-run/pull/24
 
 ## 0.5.0 — 2026-12-01
 

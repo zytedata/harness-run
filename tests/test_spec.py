@@ -140,6 +140,18 @@ def test_openrouter_provider_round_trip_and_validation() -> None:
         AgentSpec(harness="claude-code", name="a", model="openrouter/moonshotai/kimi-k3", openrouter_provider="")
 
 
+def test_context_window_round_trip_and_validation() -> None:
+    spec = AgentSpec(name="a", model="openrouter/v/m", harness="codex", context_window=1_048_576)
+    assert spec.to_dict()["context_window"] == 1_048_576
+    assert AgentSpec.from_dict(spec.to_dict()) == spec
+    assert "context_window" not in AgentSpec(name="a", model="m", harness="codex").to_dict()
+    for bad in (0, -5, True, 1.5, "1048576"):
+        with pytest.raises(ValueError, match="positive number of tokens"):
+            AgentSpec(name="a", model="openrouter/v/m", harness="codex", context_window=bad)
+    with pytest.raises(ValueError, match="requires an openrouter/ model"):
+        AgentSpec(name="a", model="gpt-5.5", harness="codex", context_window=1_000)
+
+
 def test_openrouter_routing_round_trip_and_validation() -> None:
     routing = {"order": ["moonshotai", "fireworks"], "allow_fallbacks": True}
     spec = AgentSpec(

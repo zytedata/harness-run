@@ -181,6 +181,23 @@ def test_codex_config_can_be_set_and_cleared_per_turn():
     assert apply_turn_config(session_eff, TurnConfig(codex_config=None)).codex_config is None
 
 
+def test_context_window_can_be_set_and_cleared_per_session_and_turn():
+    spec = AgentSpec(name="a", model="openrouter/v/m", harness="codex")
+    session_eff = apply_session_config(spec, SessionConfig(context_window=1_048_576))
+    assert session_eff.context_window == 1_048_576
+    assert apply_turn_config(session_eff, TurnConfig(context_window=500_000)).context_window == (
+        500_000
+    )
+    assert apply_turn_config(session_eff, TurnConfig(context_window=None)).context_window is None
+    assert TurnConfig.from_dict(TurnConfig(context_window=7).to_dict()).context_window == 7
+
+
+def test_context_window_rejects_a_turn_that_moves_to_a_known_model():
+    spec = AgentSpec(name="a", model="openrouter/v/m", harness="codex", context_window=1_000)
+    with pytest.raises(ValueError, match="context_window requires an openrouter/ model"):
+        apply_turn_config(spec, TurnConfig(model="gpt-5.5"))
+
+
 def test_sparse_round_trip_preserves_set_and_only_set_fields():
     cfg = SessionConfig(
         repos=[RepoSource.git("https://h/r.git", ref="heal-1", auth="tok")],

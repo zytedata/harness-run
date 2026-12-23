@@ -36,16 +36,6 @@ _LITELLM_PRICES_URL = (
 )
 _FETCH_TIMEOUT_S = 8.0
 
-# Context windows, not prices: both bindings pass these to their CLI because neither
-# catalogue has an entry for these ids (Claude Code would assume 200k and compact early,
-# Codex would warn and use generic metadata). An id that is missing here still runs.
-OPENROUTER_CONTEXT_WINDOWS: dict[str, int] = {
-    "openrouter/moonshotai/kimi-k3": 1_048_576,
-    "openrouter/z-ai/glm-5.3": 1_048_576,
-    "openrouter/deepseek/deepseek-v4-flash": 1_048_576,
-    "openrouter/deepseek/deepseek-v4-pro": 1_048_576,
-}
-
 # USD per 1M tokens: (input, cached input, output) — fallback only; LiteLLM wins when
 # reachable. Cache *writes* (billed at 1.25x input since 5.6) are not distinguishable in
 # Codex's usage breakdown, so cost is a slight undercount either way.

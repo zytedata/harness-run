@@ -380,6 +380,15 @@ class AgentSpec:
             pin ``openrouter_provider`` expresses. Use it to allow several providers, to
             keep fallbacks on, or to exclude providers. Requires an ``openrouter/`` model,
             and cannot be combined with ``openrouter_provider``.
+        context_window: The model's context window in tokens, for an ``openrouter/`` model,
+            or ``None`` (default) to keep the harness's own assumption for a model it does
+            not know: Codex compacts at about 258k tokens and Claude Code assumes 200k.
+            Set it to the window of the endpoint that serves the model, as listed on its
+            OpenRouter page; the harness then compacts the conversation only when that
+            fills up. On ``codex`` it becomes a model catalog entry that changes nothing
+            else (``model_context_window`` in ``codex_config`` is honoured the same way
+            and wins); on ``claude-code`` it becomes ``CLAUDE_CODE_MAX_CONTEXT_TOKENS``.
+            Requires an ``openrouter/`` model.
         codex_config: Extra Codex ``config.toml`` settings for the ``codex`` harness, as
             a mapping of dotted key to value, e.g.
             ``{"sandbox_workspace_write.network_access": True, "web_search": "disabled"}``.
@@ -451,6 +460,7 @@ class AgentSpec:
     openrouter_provider: str | None = None
     openrouter_routing: Mapping[str, Any] | None = None
     codex_config: Mapping[str, Any] | None = None
+    context_window: int | None = None
     skills_resolution: Literal["deploy", "session"] = "deploy"
 
     def __post_init__(self) -> None:
@@ -505,6 +515,20 @@ class AgentSpec:
             if not self.model.startswith("openrouter/"):
                 raise ValueError("openrouter_routing requires an openrouter/ model")
             object.__setattr__(self, "openrouter_routing", dict(self.openrouter_routing))
+        if self.context_window is not None:
+            if (
+                isinstance(self.context_window, bool)
+                or not isinstance(self.context_window, int)
+                or self.context_window <= 0
+            ):
+                raise ValueError(
+                    f"context_window must be a positive number of tokens "
+                    f"(got {self.context_window!r})"
+                )
+            if not self.model.startswith("openrouter/"):
+                # A model the harness knows already has its real window, and on codex a
+                # catalog entry for it would replace that model's own metadata.
+                raise ValueError("context_window requires an openrouter/ model")
         if self.codex_config is not None:
             if not isinstance(self.codex_config, Mapping):
                 raise ValueError("codex_config must be a mapping of dotted key to value")
@@ -567,6 +591,8 @@ class AgentSpec:
             d["openrouter_routing"] = dict(self.openrouter_routing)
         if self.codex_config is not None:
             d["codex_config"] = dict(self.codex_config)
+        if self.context_window is not None:
+            d["context_window"] = self.context_window
         if self.skills_resolution != "deploy":
             d["skills_resolution"] = self.skills_resolution
         return d
@@ -614,6 +640,7 @@ class AgentSpec:
                 dict(d["openrouter_routing"]) if d.get("openrouter_routing") is not None else None
             ),
             codex_config=dict(d["codex_config"]) if d.get("codex_config") is not None else None,
+            context_window=d.get("context_window"),
             skills_resolution=d.get("skills_resolution", "deploy"),
         )
 

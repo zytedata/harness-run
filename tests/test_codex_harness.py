@@ -25,6 +25,7 @@ from codex_fakes import (
 from harness_run import AgentSpec, local
 from harness_run.events import AgentEvent
 from harness_run.harness import pricing
+from harness_run.harness._codex_catalog import unknown_model_template
 from harness_run.harness.codex import CodexEventTranslator, CodexHarness
 from harness_run.harness.context import RunContext
 from harness_run.spec import McpServer, SystemPrompt
@@ -1052,8 +1053,8 @@ def test_openrouter_build_options_emits_provider_config(tmp_path):
     assert 'web_search="disabled"' in ovr
     # The prefix is ours, not OpenRouter's: codex gets the provider-relative id.
     assert opts.thread_args["model"] == "moonshotai/kimi-k3"
-    # Known model → real context window instead of codex's fallback metadata.
-    assert "model_context_window=1048576" in ovr
+    # No context_window → codex's fallback metadata, no catalog.
+    assert "model_catalog_json" not in ovr
 
 
 def test_openrouter_run_can_use_local_metadata_proxy(tmp_path):
@@ -1156,14 +1157,83 @@ def test_openai_model_gets_no_openrouter_config(tmp_path):
     assert "effort" not in opts.run_args  # unchanged for the OpenAI path
 
 
-def test_unknown_openrouter_model_skips_context_window(tmp_path):
-    spec = AgentSpec(name="a", model="openrouter/some/other-model", harness="codex")
+def _catalog_entry(opts, slug):
+    ovr = [o for o in opts.codex_config.config_overrides if o.startswith("model_catalog_json=")]
+    assert len(ovr) == 1
+    path = pathlib.Path(json.loads(ovr[0].split("=", 1)[1]))
+    assert path.parent == opts.codex_home
+    models = json.loads(path.read_text())["models"]
+    return [m for m in models if m["slug"] == slug], models
+
+
+def test_context_window_writes_a_catalog_entry_for_the_model(tmp_path):
+    spec = AgentSpec(
+        name="a", model="openrouter/some/other-model", harness="codex", context_window=1_048_576
+    )
     opts = CodexHarness().build_options(
         spec, _ctx(tmp_path, spec, secrets={"OPENROUTER_API_KEY": "k"})
     )
+    (entry,), models = _catalog_entry(opts, "some/other-model")
+    assert entry["context_window"] == entry["max_context_window"] == 1_048_576
+    # Everything else is codex's fallback metadata for unknown models.
+    template = unknown_model_template()["model"]
+    changed = {"slug", "display_name", "context_window", "max_context_window"}
+    assert {k: v for k, v in entry.items() if k not in changed} == {
+        k: v for k, v in template.items() if k not in changed
+    }
+    # The bundled models stay listed (subagent tooling describes them).
+    assert len(models) > 1
+    assert "model_context_window" not in "\n".join(opts.codex_config.config_overrides)
+
+
+def test_codex_config_model_context_window_wins(tmp_path):
+    spec = AgentSpec(
+        name="a", model=_OR_MODEL, harness="codex", context_window=500_000,
+        codex_config={"model_context_window": 1_048_576},
+    )
+    opts = CodexHarness().build_options(
+        spec, _ctx(tmp_path, spec, secrets={"OPENROUTER_API_KEY": "k"})
+    )
+    (entry,), _ = _catalog_entry(opts, "moonshotai/kimi-k3")
+    assert entry["max_context_window"] == 1_048_576
+
+
+def test_codex_config_model_context_window_alone_is_enough(tmp_path):
+    spec = _or_spec(codex_config={"model_context_window": 1_048_576})
+    opts = CodexHarness().build_options(
+        spec, _ctx(tmp_path, spec, secrets={"OPENROUTER_API_KEY": "k"})
+    )
+    (entry,), _ = _catalog_entry(opts, "moonshotai/kimi-k3")
+    assert entry["context_window"] == 1_048_576
+
+
+def test_callers_own_model_catalog_is_left_alone(tmp_path):
+    spec = _or_spec(context_window=1_048_576, codex_config={"model_catalog_json": "/x.json"})
+    opts = CodexHarness().build_options(
+        spec, _ctx(tmp_path, spec, secrets={"OPENROUTER_API_KEY": "k"})
+    )
+    ovr = [o for o in opts.codex_config.config_overrides if "model_catalog_json" in o]
+    assert ovr == ['model_catalog_json="/x.json"']
+
+
+@pytest.mark.parametrize("bad", ["1048576", 0, -1, True, 1.5])
+def test_codex_config_model_context_window_must_be_tokens(tmp_path, bad):
+    spec = _or_spec(codex_config={"model_context_window": bad})
+    with pytest.raises(ValueError, match="model_context_window"):
+        CodexHarness().build_options(
+            spec, _ctx(tmp_path, spec, secrets={"OPENROUTER_API_KEY": "k"})
+        )
+
+
+def test_model_context_window_on_an_openai_model_is_not_turned_into_a_catalog(tmp_path):
+    spec = AgentSpec(
+        name="a", model="gpt-5.5", harness="codex",
+        codex_config={"model_context_window": 100_000},
+    )
+    opts = CodexHarness().build_options(spec, _ctx(tmp_path, spec))
     ovr = "\n".join(opts.codex_config.config_overrides)
-    assert 'model_provider="openrouter"' in ovr  # still routed
-    assert "model_context_window" not in ovr  # codex's fallback metadata applies
+    assert "model_catalog_json" not in ovr
+    assert "model_context_window=100000" in ovr
 
 
 def test_openrouter_output_schema_is_also_asked_for_in_words(tmp_path):
@@ -1460,12 +1530,13 @@ def test_unused_model_auth_key_never_reaches_the_agent(tmp_path):
     assert "OPENAI_API_KEY" not in env
 
 
-def test_openrouter_provider_keeps_the_known_context_window(tmp_path):
+def test_openrouter_provider_keeps_the_context_window(tmp_path):
     spec = AgentSpec(
         name="a",
         model=_OR_MODEL,
         harness="codex",
         openrouter_provider="moonshotai",
+        context_window=1_048_576,
     )
     opts = CodexHarness().build_options(
         spec, _ctx(tmp_path, spec, secrets={"OPENROUTER_API_KEY": "k"})
@@ -1473,7 +1544,7 @@ def test_openrouter_provider_keeps_the_known_context_window(tmp_path):
     overrides = "\n".join(opts.codex_config.config_overrides)
 
     assert opts.thread_args["model"] == "moonshotai/kimi-k3"
-    assert "model_context_window=1048576" in overrides
+    assert "model_catalog_json=" in overrides
     assert not opts.warnings
 
 

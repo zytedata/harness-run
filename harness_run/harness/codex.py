@@ -52,6 +52,10 @@ Spec translation (parity notes):
 * ``allowed_tools`` / ``disallowed_tools`` → no Codex equivalent; rejected before launch.
 * ``codex_config``     → ``--config key=value`` overrides, appended after the harness's
                          own, so they win.
+* ``context_window``   → for an ``openrouter/`` model, a ``model_catalog_json`` written
+                         into ``CODEX_HOME`` (see the OpenRouter notes below). A
+                         ``model_context_window`` in ``codex_config`` sets the same window
+                         and wins; a ``model_catalog_json`` there disables it.
 * ``max_buffer_size``  → inert: it caps one NDJSON message on the Claude Agent SDK's own
                          stdout transport, and the Codex app-server SDK frames its stream
                          itself with no equivalent knob.
@@ -106,11 +110,12 @@ instructions (:func:`_shared.openrouter_schema_steer`). Without that, a model th
 ignores the unenforced format returns prose and ``structured_output`` comes back ``None``.
 
 Codex ships no catalog entry for these models, so it falls back to generic metadata and
-warns that this "can degrade performance". :data:`pricing.OPENROUTER_CONTEXT_WINDOWS`
-carries the context window for the models we vouch for, passed as ``model_context_window``
-so the agent is not compacted at a guessed limit. Any other ``openrouter/*`` id still
-runs with Codex's generic context metadata. OpenRouter's response metadata supplies its
-exact cost and budget accounting.
+warns that this "can degrade performance". That metadata caps the context window at 272k
+(compaction at about 258k), and ``model_context_window`` alone cannot raise the cap. With
+``context_window`` set (or ``model_context_window`` in ``codex_config``), the binding writes
+a model catalog with an entry for the model that copies the fallback metadata and changes
+only the window (:mod:`._codex_catalog`). OpenRouter's response metadata supplies its exact
+cost and budget accounting.
 
 Every OpenRouter turn goes through the toolkit's own proxy (:mod:`._openrouter_proxy`),
 started and closed by :func:`_shared.run_with_openrouter_proxy`, which the Claude binding
@@ -132,6 +137,7 @@ from ..control import ControlledStream, ControlMessage
 from ..events import AgentEvent
 from ..spec import SystemPrompt
 from . import pricing
+from ._codex_catalog import write_model_catalog
 from ._usage import from_codex_counts, merge_usage
 from ._shared import (
     GITHUB_MCP_TOKEN_KEYS,
@@ -643,10 +649,27 @@ class CodexHarness:
             # outright (400 before the first token), so it is off for these turns.
             'web_search="disabled"',
         ]
-        window = pricing.OPENROUTER_CONTEXT_WINDOWS.get(model)
-        if window is not None:
-            overrides.append(f"model_context_window={window}")
         return overrides
+
+    def _context_window_overrides(self, spec: AgentSpec, codex_home: Path) -> list[str]:
+        """``model_catalog_json`` override giving an OpenRouter model its real window.
+
+        ``model_context_window`` alone is capped at the fallback metadata's 272k, so the
+        window goes into a catalog entry instead (:mod:`._codex_catalog`).
+        """
+        codex_config = spec.codex_config or {}
+        if "model_catalog_json" in codex_config:
+            return []  # the caller's own catalog; theirs to get right
+        window = codex_config.get("model_context_window", spec.context_window)
+        if window is None:
+            return []
+        if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+            raise ValueError(
+                f"model_context_window must be a positive number of tokens (got {window!r})"
+            )
+        slug = spec.model[len(OPENROUTER_PREFIX) :]
+        path = write_model_catalog(codex_home, slug, window)
+        return [f"model_catalog_json={json.dumps(str(path))}"]
 
     async def _resolved_routing(self, thread: Any) -> dict[str, Any]:
         """Report the provider that the Codex app-server bound to this thread.
@@ -749,6 +772,7 @@ class CodexHarness:
             # The per-run proxy that holds the account key (see :mod:`._openai_proxy`).
             *([f"openai_base_url={json.dumps(openai_base_url)}"] if openai_proxied else []),
             *mcp_overrides,
+            *(self._context_window_overrides(spec, codex_home) if openrouter else []),
             *(f"{k}={json.dumps(v)}" for k, v in (spec.codex_config or {}).items()),
         ]
         env["CODEX_HOME"] = str(codex_home)

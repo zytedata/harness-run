@@ -50,7 +50,6 @@ from ..control import ControlledStream, ControlMessage
 from ..events import AgentEvent
 from ..spec import SystemPrompt
 from ..structured import parse_structured_output
-from . import pricing
 from ._usage import from_claude_cli_usage, from_claude_model_usage
 from ._shared import (
     GITHUB_MCP_TOKEN_KEYS as _GITHUB_MCP_TOKEN_KEYS,
@@ -107,6 +106,7 @@ def _openrouter_env(
     api_key: str,
     shell_wrapper: Path,
     base_url: str = _OPENROUTER_ANTHROPIC_BASE,
+    context_window: int | None = None,
 ) -> dict[str, str]:
     """Env that points the Claude CLI at OpenRouter for ``model``.
 
@@ -136,10 +136,9 @@ def _openrouter_env(
         "CLAUDE_CODE_USE_BEDROCK": "",
         "CLAUDE_CODE_USE_FOUNDRY": "",
     }
-    window = pricing.OPENROUTER_CONTEXT_WINDOWS.get(model)
-    if window is not None:
+    if context_window is not None:
         # Claude Code otherwise assumes 200k for an unknown model and compacts early.
-        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(window)
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(context_window)
     return env
 
 
@@ -453,6 +452,7 @@ class ClaudeCodeHarness:
                     openrouter_client_token or api_key,
                     shell_wrapper,
                     openrouter_base_url or _OPENROUTER_ANTHROPIC_BASE,
+                    spec.context_window,
                 )
             )
             # The CLI wants the provider-relative id; the prefix is the toolkit's own.

@@ -21,7 +21,8 @@ separately on both harnesses:
 - ✅ passed locally and remotely
 - ⚠️ works, with the reliability note in the last column
 
-All four models have a 1,048,576-token context window, on both harnesses.
+All four models have a 1,048,576-token context window. The library does not assume it: set
+`context_window` to use it (see [Context window](#context-window) below).
 
 | Model | Harness | Completes a turn | Structured output | Shell tools | Exact cost | Provider selection | Notes |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | --- |
@@ -61,10 +62,40 @@ shown it. So prefer Codex for DeepSeek v4 Flash and Pro when a single run has to
 A Claude Code turn that hits this is reported as `error_no_final_text` rather than a success, so the
 caller can retry or switch harness.
 
-For an `openrouter/*` id the library does not list, only the context window is missing: Codex falls
-back to generic model metadata and warns, and Claude Code assumes 200k tokens, so it compacts the
-conversation earlier than the model needs. Add the model to `OPENROUTER_CONTEXT_WINDOWS` in
-`harness/pricing.py` to fix that.
+Any other `openrouter/*` id runs the same way. Neither harness knows these models, so set
+`context_window` for each one, as described next.
+
+### Context window
+
+Neither CLI knows the window of an `openrouter/*` model. Codex falls back to generic model
+metadata (and warns) that caps the window at 272k, so it compacts the conversation at about 258k
+tokens. Claude Code assumes 200k. Set `context_window` to the window of the endpoint that serves
+the model, on the spec, the session or the turn:
+
+```python
+spec = AgentSpec(
+    name="scraper",
+    harness="codex",
+    model="openrouter/deepseek/deepseek-v4-flash",
+    context_window=1_048_576,
+)
+```
+
+The window can depend on the provider OpenRouter routes to, so check the model's providers on
+OpenRouter, and pin one (see below) if they differ.
+
+- **Claude Code** gets it as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
+- **Codex** caps `model_context_window` at the model's maximum window, so the setting alone has no
+  effect. Instead, the harness writes a model catalog into `CODEX_HOME`: Codex's own bundled
+  catalog plus one entry for the model. The entry copies the metadata Codex uses for unknown
+  models and changes only the window, so the model sees the same instructions and tools as
+  without it. `model_context_window` in `codex_config` is honoured the same way and wins over
+  `context_window`; a `model_catalog_json` in `codex_config` replaces the harness's catalog.
+  The copied metadata is tied to the pinned Codex version and is regenerated with
+  `dev/gen_codex_unknown_model.py` when it changes.
+
+`dev/live_codex_context_window.py` checks the window Codex reports for a model, for a fraction
+of a cent.
 
 What can stop a new model is the OpenRouter account, not the library. An account restricted to
 zero-data-retention endpoints refuses a model that has none, with HTTP 404 and a data-policy

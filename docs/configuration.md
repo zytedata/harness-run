@@ -18,7 +18,7 @@ configures:
 |---|---|---|---|
 | deploy | `AgentSpec` | `sandbox.deploy(spec)` | identity (`name`), image contents (`packages`, the agent `env`, the harness CLIs — `harnesses=(...)` bakes several), and the *defaults* for everything below |
 | session | `SessionConfig` | `engine.start_session(config=...)` | the conversation's world: `repos`, `skills`, `mcp_servers`, `system_prompt`, `harness` (selects among the baked CLIs), `checkpoint`/`interactive`, `extra_env` — plus session-wide defaults for the turn knobs |
-| turn | `TurnConfig` | `session.run(config=...)` / `send(config=...)` | the knobs the harness re-reads every invocation: `model`, `openrouter_provider`, `openrouter_routing`, `reasoning_effort`, `max_turns`, `max_budget_usd`, `max_buffer_size`, `background_task_timeout`, `permission_mode`, tool lists, `output_schema` |
+| turn | `TurnConfig` | `session.run(config=...)` / `send(config=...)` | the knobs the harness re-reads every invocation: `model`, `openrouter_provider`, `openrouter_routing`, `context_window`, `reasoning_effort`, `max_turns`, `max_budget_usd`, `max_buffer_size`, `background_task_timeout`, `permission_mode`, tool lists, `output_schema` |
 
 Both config types are **sparse overlays**: a field left at `INHERIT` (the default) keeps
 the value from the layer below; a set field replaces it wholesale (`extra_env` is the one
@@ -92,6 +92,10 @@ Beyond skills, several `AgentSpec` fields shape what the agent can do and the en
   several providers, a deny list, fallbacks on, a price or throughput sort (see
   [Full provider routing control](openrouter.md#full-provider-routing-control)). Also settable per session and
   per turn.
+- **`context_window`** — the context window, in tokens, of an `openrouter/` model, so the harness
+  compacts the conversation only when that fills up. Unset, Codex compacts at about 258k tokens and
+  Claude Code assumes 200k (see [Context window](openrouter.md#context-window)). Also settable per
+  session and per turn.
 - **`allowed_tools` / `disallowed_tools`** — tool allow/deny lists. Unset `allowed_tools` defaults to a
   coding-agent set (`Read, Write, Edit, Bash, Glob, Grep, TodoWrite`); the `Skill` tool is enabled
   automatically when skills are present.

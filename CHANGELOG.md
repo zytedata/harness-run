@@ -46,7 +46,7 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
   compacted at about 258k tokens all along. Every `openrouter/*` model now gets its harness's
   default unless the caller sets the new `context_window`. **Update:** to keep the 1M window
   for Kimi K3, GLM-5.3 or DeepSeek v4 on Claude Code, and to get it on Codex for the first time,
-  set `context_window=1_048_576` on the spec, session or turn.
+  set `context_window=1_048_576` on the spec, session or turn. ([#24])
 
 ### Added
 
@@ -57,7 +57,7 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
   compares the request the pinned Codex binary sends with and without it). A
   `model_context_window` in `codex_config` now works the same way for these models. See
   [Context window](docs/openrouter.md#context-window). Takes effect on the engine, so a sandbox
-  engine needs a redeploy.
+  engine needs a redeploy. ([#24])
 
 ### Fixed
 
@@ -88,6 +88,7 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 [#21]: https://github.com/zytedata/harness-run/pull/21
 [#22]: https://github.com/zytedata/harness-run/pull/22
+[#24]: https://github.com/zytedata/harness-run/pull/24
 
 ## 0.5.0 — 2026-12-01
 

@@ -250,7 +250,7 @@ def test_proxy_sends_provider_choice_to_openrouter(monkeypatch):
         def getheaders(self):
             return [("Content-Type", "application/json")]
 
-        def read(self, _size=-1):
+        def read1(self, _size=-1):
             body, self._body = self._body, b""
             return body
 
@@ -318,7 +318,7 @@ class _FakeResponse:
     def getheaders(self):
         return [("Content-Type", self._content_type)]
 
-    def read(self, _size=-1):
+    def read1(self, _size=-1):
         body, self._body = self._body, b""
         return body
 
@@ -603,7 +603,7 @@ def test_the_response_reaches_the_client_unchanged(monkeypatch):
         def getheaders(self):
             return [("Content-Type", "text/event-stream")]
 
-        def read(self, _size=-1):
+        def read1(self, _size=-1):
             return self._remaining.pop(0) if self._remaining else b""
 
         def close(self):
@@ -621,3 +621,84 @@ def test_the_response_reaches_the_client_unchanged(monkeypatch):
     assert payload == b"".join(chunks)
     event = proxy.drain_events()[0]
     assert event.raw["cost_usd"] == 0.0015
+
+
+def test_streaming_response_forwards_first_sse_chunk_before_upstream_finishes(monkeypatch):
+    """Small SSE chunks must reach the client as they arrive, not wait for 64 KiB or EOF."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    first_chunk = b'data: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+    second_chunk = (
+        b'data: {"type":"response.completed","response":'
+        b'{"model":"moonshotai/kimi-k3","usage":{"cost":0.001}}}\n\n'
+    )
+    release_second = threading.Event()
+
+    class ChunkedUpstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for part in (first_chunk, second_chunk):
+                self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+                self.wfile.flush()
+                if part is first_chunk:
+                    release_second.wait(timeout=5)
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+    upstream_server = ThreadingHTTPServer(("127.0.0.1", 0), ChunkedUpstream)
+    upstream_server.daemon_threads = True
+    upstream_thread = threading.Thread(target=upstream_server.serve_forever, daemon=True)
+    upstream_thread.start()
+    upstream_port = upstream_server.server_address[1]
+
+    class LocalUpstream(http.client.HTTPConnection):
+        def __init__(self, _host, timeout=600):
+            super().__init__("127.0.0.1", upstream_port, timeout=timeout)
+
+    monkeypatch.setattr(proxy_module.http.client, "HTTPSConnection", LocalUpstream)
+
+    try:
+        with OpenRouterProxy("real-key", expected_model="moonshotai/kimi-k3") as proxy:
+            target = urlsplit(proxy.base_url)
+            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=3)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/v1/responses",
+                    body=json.dumps(
+                        {"model": "moonshotai/kimi-k3", "input": "hi", "stream": True}
+                    ),
+                    headers={
+                        "Authorization": f"Bearer {proxy.client_token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                assert resp.status == 200
+                # Exact-length read avoids short-read flakiness while still proving the
+                # first event arrives before upstream is released to send the rest.
+                got_first = resp.read(len(first_chunk))
+                assert got_first == first_chunk
+                release_second.set()
+                rest = resp.read()
+                assert rest == second_chunk
+            finally:
+                release_second.set()
+                conn.close()
+            assert proxy.wait_until_idle()
+            assert proxy.exact_cost_usd == 0.001
+    finally:
+        upstream_server.shutdown()
+        upstream_server.server_close()

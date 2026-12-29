@@ -44,3 +44,17 @@ def test_parse_no_schema_returns_parsed_json():
     # helper it returns the parsed JSON as-is (documented behavior), and None for no text.
     assert parse_structured_output('{"k": 1}', None) == {"k": 1}
     assert parse_structured_output(None, None) is None
+
+
+def test_extract_and_parse_single_element_object_array():
+    schema = {"type": "array", "items": {"type": "object", "required": ["id"]}}
+    assert extract_json('[{"id": 1}]') == [{"id": 1}]
+    assert parse_structured_output('[{"id": 1}]', schema) == [{"id": 1}]
+    assert extract_json('Result:\n[{"id": 1}]\nDone.') == [{"id": 1}]
+    fenced = 'Here:\n```json\n[{"id": 1, "tags": ["a"]}]\n```'
+    assert parse_structured_output(fenced, schema) == [{"id": 1, "tags": ["a"]}]
+    # Non-enclosing bracket citations, malformed outer objects, and multiple objects keep
+    # existing semantics.
+    assert extract_json('Source [1]\n{"a": 1}') == {"a": 1}
+    assert extract_json('{"broken": {"id": 1},}') is None
+    assert extract_json('{"id": 1}\n{"id": 2}') is None

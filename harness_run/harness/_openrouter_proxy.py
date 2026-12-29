@@ -471,7 +471,9 @@ class OpenRouterProxy:
                     self.end_headers()
                     captured = bytearray()
                     try:
-                        while chunk := response.read(64 * 1024):
+                        # ``read1`` returns what has arrived, so a server-sent event is
+                        # passed on when it comes and not when 64 KB have piled up.
+                        while chunk := response.read1(64 * 1024):
                             _append_capture(captured, chunk)
                             self.wfile.write(chunk)
                             self.wfile.flush()

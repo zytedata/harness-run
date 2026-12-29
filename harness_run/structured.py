@@ -20,32 +20,42 @@ import json
 import re
 from typing import Any
 
-_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
+_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 
 
 def extract_json(text: str) -> Any | None:
     """Pull the most likely JSON value out of an assistant message.
 
     Tries, in order: a fenced ```json block, then the first balanced ``{...}``/``[...]``
-    span, then the whole stripped string. Returns the parsed value or ``None``.
+    span (preferring an enclosing array over an inner object), then the whole stripped
+    string. Returns the parsed value or ``None``.
     """
     if not text:
         return None
-    m = _FENCE.search(text)
-    if m:
+    for m in _FENCE.finditer(text):
         try:
-            return json.loads(m.group(1))
+            value = json.loads(m.group(1))
         except json.JSONDecodeError:
-            pass
-    # First balanced object/array span (greedy from first opener to last matching closer).
+            continue
+        if isinstance(value, (dict, list)):
+            return value
+    # Balanced object/array spans: prefer an outer array when it wraps a single object
+    # (e.g. `[{"id": 1}]`), otherwise keep object-first preference (e.g. `Source [1] {"a": 1}`).
+    obj: tuple[int, int, Any] | None = None
     for opener, closer in (("{", "}"), ("[", "]")):
         start = text.find(opener)
         end = text.rfind(closer)
         if 0 <= start < end:
             try:
-                return json.loads(text[start : end + 1])
+                value = json.loads(text[start : end + 1])
             except json.JSONDecodeError:
                 continue
+            if opener == "{":
+                obj = (start, end, value)
+            elif obj is None or (start < obj[0] and end > obj[1]):
+                return value
+    if obj is not None:
+        return obj[2]
     try:
         return json.loads(text.strip())
     except (json.JSONDecodeError, AttributeError):

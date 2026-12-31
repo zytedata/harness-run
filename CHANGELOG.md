@@ -93,6 +93,9 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
   fallback table), checkpoint/resume, interrupt and steering are supported; `permission_mode`
   other than `bypassPermissions`, tool allow/deny lists and hooks are rejected. See
   [Harnesses and models](docs/harnesses-and-models.md#antigravity). ([#14])
+- Built-in fallback prices (used when LiteLLM's table cannot be read) for `gpt-6.3-astra` and
+  `gpt-6.2-astra`, with their long-context rates, and for `gemini-helium`; the `gemini-4-carbon` and
+  `gemini-4-argon` rows carry the rate in force since 2026-12-01.
 - Skills can be resolved at session start instead of being baked into the sandbox image:
   `AgentSpec(skills_resolution="session")` bakes no skills, and every session's first turn resolves the
   effective sources (the spec's, or a `SessionConfig(skills=...)` override) on the worker, so a push to

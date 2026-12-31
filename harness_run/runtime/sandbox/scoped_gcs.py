@@ -69,11 +69,16 @@ def run_object_prefixes(output_bucket: str, session_id: str) -> tuple[str, str, 
     """``(bucket, base, prefixes)``: every object-name prefix one run touches in the bucket.
 
     ``output_bucket`` is the engine's ``gs://bucket[/prefix]``. The list is the whole GCS
-    surface of a turn (handoff objects, the events mirror, checkpoints, artifacts); the
+    surface of a turn (the token objects, the events mirror, checkpoints, artifacts); the
     checkpoint keys use the Claude session id the worker derives from the toolkit session
     id (``session_store._claude_session_id``), so the mapping is done here too.
 
-    Every writer of run objects must appear here: ``tests/test_scoped_gcs.py`` drives the
+    The session and turn config records (``handoff.py``) are deliberately absent: the
+    client writes and reads them with its own credentials and the worker gets the configs
+    in the ``/turn`` body, so the run's token must not be able to change what a later turn
+    of the session is configured to run.
+
+    Every worker-side writer of run objects must appear here: ``tests/test_scoped_gcs.py`` drives the
     checkpoint code (Codex thread persist + resume, transcript store, workspace snapshot)
     through a recording store and fails on any key outside these prefixes. A prefix costs
     token budget (see :func:`access_boundary`): 10 rules is the google-auth maximum.
@@ -83,8 +88,6 @@ def run_object_prefixes(output_bucket: str, session_id: str) -> tuple[str, str, 
     csid = _claude_session_id(session_id)
     prefixes = [
         f"{base}invocation-secrets/{session_id}-",        # staged secrets + the refresh token
-        f"{base}session-config/{session_id}.json",        # the session's persisted config
-        f"{base}turn-config/{session_id}-",               # this turn's config
         f"{base}events/{session_id}/",                    # the live mirror / durable history
         f"{base}checkpoints/sessions/{csid}/",            # transcript batches
         f"{base}checkpoints/workspace/{csid}.tar.gz",     # workspace snapshot

@@ -65,11 +65,11 @@ def test_list_sessions_reads_the_mirror_newest_first(tmp_path):
 
 def test_engine_list_sessions_and_history_use_the_mirror(tmp_path, monkeypatch):
     store = LocalBlobStore(str(tmp_path))
-    store.put_bytes("events/s1/000000000001000.jsonl", json.dumps(history.mirror_line(_result_event("x"))).encode())
+    store.put_bytes("events/0b6e1c5e-6a0f-4a5e-9d1b-3f1f6d1c2a01/000000000001000.jsonl", json.dumps(history.mirror_line(_result_event("x"))).encode())
     monkeypatch.setattr(history, "GcsBlobStore", lambda bucket, *a, **kw: store)
     engine = make_engine(FakeSandboxProvider())
-    assert [s["session_id"] for s in engine.list_sessions()] == ["s1"]
-    assert [e.summary for e in engine.get_session("s1").history()] == ["x"]
+    assert [s["session_id"] for s in engine.list_sessions()] == ["0b6e1c5e-6a0f-4a5e-9d1b-3f1f6d1c2a01"]
+    assert [e.summary for e in engine.get_session("0b6e1c5e-6a0f-4a5e-9d1b-3f1f6d1c2a01").history()] == ["x"]
 
 
 def test_reattached_session_reconstructs_last_result(monkeypatch):

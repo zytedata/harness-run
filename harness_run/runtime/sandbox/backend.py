@@ -77,6 +77,15 @@ DIRECT_RETRY_SLEEP_S = 1.0
 # When the sandbox is gone, how long the mirror is given to show a terminal result the
 # worker may have flushed just before dying.
 GONE_GRACE_S = 30.0
+# While the stream tails the mirror because the sandbox stopped answering (not gone), it asks
+# the sandbox again this often. A worker that answers without knowing the turn restarted (an
+# OOM kills the worker and the container comes back empty), and one that is gone is gone:
+# either ends the run after GONE_GRACE_S. One that keeps not answering for
+# UNANSWERED_MAX_S ends it too, instead of the mirror tail's hour; anything the worker writes
+# to the mirror meanwhile (its resource samples come every 20 s) counts as an answer, so a
+# proxy outage alone does not cut a live turn.
+UNANSWERED_PROBE_S = 60.0
+UNANSWERED_MAX_S = 600.0
 # Attempts to hand a turn to a sandbox: a sandbox that definitely never accepted the turn
 # (gone, or refusing) is dropped and another claimed. A ``/turn`` call whose answer was lost
 # is instead settled with THAT sandbox (``SandboxSession._reconcile``): the worker's acceptance
@@ -200,15 +209,20 @@ async def _stream_turn(
 
     Direct first: one call per event batch, held by the worker until something new exists
     (an event is seen within one proxy round trip of its emission). When the sandbox is
-    gone (:class:`SandboxGone`) or the proxy fails :data:`DIRECT_MAX_FAILURES` times in a
-    row, the stream switches to the GCS mirror tail — skipping the events already
-    delivered — and ends with the mirror's terminal result. A sandbox that is gone and
-    left no terminal record ends the run with an explained error result after
-    :data:`GONE_GRACE_S`, never by hanging.
+    gone (:class:`SandboxGone`), its worker no longer knows the turn (it restarted: an OOM
+    looks like this when the container comes back), or the proxy fails
+    :data:`DIRECT_MAX_FAILURES` times in a row, the stream switches to the GCS mirror tail —
+    skipping the events already delivered — and ends with the mirror's terminal result.
+    A turn that is lost (gone, or unknown to its worker) and left no terminal record ends the
+    run with an explained error result after :data:`GONE_GRACE_S`, never by hanging. A
+    sandbox that only stops answering is asked again every :data:`UNANSWERED_PROBE_S` while
+    the mirror is tailed; the run ends the same way once it turns out lost or done with the turn, or after
+    :data:`UNANSWERED_MAX_S` with neither an answer nor a new mirror write from the turn
+    (``mirror_max_wait_s`` bounds the tail).
     """
     yielded = 0
     failures = 0
-    gone = False
+    lost: str | None = None  # "gone" | "restarted" once the turn is known to be lost
     while True:
         try:
             resp = await asyncio.to_thread(
@@ -217,7 +231,7 @@ async def _stream_turn(
                 timeout_s=EVENTS_CALL_TIMEOUT_S,
             )
         except SandboxGone:
-            gone = True
+            lost = "gone"
             break
         except Exception:  # noqa: BLE001 — proxy/platform blip: retry, then fall back
             failures += 1
@@ -227,7 +241,11 @@ async def _stream_turn(
             continue
         failures = 0
         if not resp.get("ok"):
-            break  # the worker does not know the turn (restarted?): the mirror decides
+            # The worker answers but does not know the turn: it restarted and the turn died
+            # with it. The mirror may still hold a result flushed just before; nothing more
+            # will come.
+            lost = "restarted"
+            break
         for line in resp.get("events") or []:
             yielded += 1
             try:
@@ -248,25 +266,102 @@ async def _stream_turn(
             return
 
     skip = yielded
-    async for event in tail_stream(
-        events_uri, session_id, turn_id=turn_id, accept_event=lambda ev: not is_sample(ev),
-        max_wait_s=GONE_GRACE_S if gone else mirror_max_wait_s, **store_kwargs,
-    ):
-        if skip:
-            skip -= 1
-            continue
-        yield event
-        if event.kind == "result":
-            return
+    # When the turn's mirror last showed something: the worker wrote it, so it is alive.
+    mirror_seen = [time.monotonic()]
+
+    def accept(ev: AgentEvent) -> bool:
+        mirror_seen[0] = time.monotonic()
+        return not is_sample(ev)
+
+    tail = tail_stream(
+        events_uri, session_id, turn_id=turn_id, accept_event=accept,
+        max_wait_s=GONE_GRACE_S if lost else mirror_max_wait_s, **store_kwargs,
+    )
+    watch = None if lost else asyncio.ensure_future(
+        _watch_unanswered(provider, sandbox, turn_id, mirror_seen))
+    loop = asyncio.get_running_loop()
+    grace_until: float | None = None
+    nxt: asyncio.Future = asyncio.ensure_future(tail.__anext__())
+    try:
+        while True:
+            waiting: set[asyncio.Future] = {nxt}
+            if watch is not None and grace_until is None:
+                waiting.add(watch)
+            timeout = None if grace_until is None else max(0.0, grace_until - loop.time())
+            done, _ = await asyncio.wait(waiting, timeout=timeout,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if watch is not None and watch in done and grace_until is None:
+                lost = watch.result()
+                grace_until = loop.time() + GONE_GRACE_S
+            if nxt in done:
+                try:
+                    event = nxt.result()
+                except StopAsyncIteration:
+                    break
+                nxt = asyncio.ensure_future(tail.__anext__())
+                if skip:
+                    skip -= 1
+                    continue
+                yield event
+                if event.kind == "result":
+                    return
+            elif grace_until is not None and loop.time() >= grace_until:
+                break
+    finally:
+        for task in (nxt, watch):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:  # noqa: BLE001 — cancelled, or the tail's own end
+                    pass
+        await tail.aclose()
     yield _synthetic_result(
-        (
-            "the sandbox is gone (deleted, TTL-expired or crashed — an OOM shows up this way) "
-            "and its event mirror holds no terminal result"
-            if gone else
-            "the sandbox stopped answering and its event mirror never showed a terminal result"
-        ),
+        {
+            "gone": "the sandbox is gone (deleted, TTL-expired or crashed — an OOM shows up "
+                    "this way) and its event mirror holds no terminal result",
+            "restarted": "the sandbox's worker restarted and no longer knows the turn (an OOM "
+                         "shows up this way) and its event mirror holds no terminal result",
+            "finished": "the turn ended on the worker but its event mirror holds no terminal "
+                        "result",
+            "unanswered": f"the sandbox stopped answering for {UNANSWERED_MAX_S / 60:g} min "
+                          "and its event mirror holds no terminal result",
+        }.get(lost or "", "the sandbox stopped answering and its event mirror never showed a "
+                          "terminal result"),
         session_id, "sandbox_unreachable",
     )
+
+
+async def _watch_unanswered(provider: SandboxProvider, sandbox: str, turn_id: str,
+                            mirror_seen: list[float]) -> str:
+    """Ask a sandbox that stopped answering about the turn every :data:`UNANSWERED_PROBE_S`;
+    returns once the turn is known lost (``"gone"``, ``"restarted"``), the worker says it
+    finished (``"finished"``: the mirror then has the grace to show its result, which may never
+    come when the terminal mirror write failed), or the sandbox has shown no sign of life for
+    :data:`UNANSWERED_MAX_S` (``"unanswered"``). An answer that knows the still-running turn,
+    or a new mirror write (``mirror_seen[0]``, its monotonic time), only restarts the clock:
+    the mirror tail goes on delivering."""
+    last_answer = time.monotonic()
+    while True:
+        await asyncio.sleep(UNANSWERED_PROBE_S)
+        try:
+            resp = await asyncio.to_thread(
+                provider.call, sandbox, "/events",
+                # past any event the turn can have: asks whether the worker knows the turn
+                {"turn_id": turn_id, "since": 2**31, "wait": 0},
+                timeout_s=TURN_CALL_TIMEOUT_S,
+            )
+        except SandboxGone:
+            return "gone"
+        except Exception:  # noqa: BLE001 — still not answering
+            if time.monotonic() - max(last_answer, mirror_seen[0]) >= UNANSWERED_MAX_S:
+                return "unanswered"
+            continue
+        if not resp.get("ok"):
+            return "restarted"
+        if resp.get("done"):  # since is past every event, so this is the turn's own end
+            return "finished"
+        last_answer = time.monotonic()
 
 
 # -- control plane -------------------------------------------------------------
@@ -316,8 +411,9 @@ def deploy(
     refill is the one sandbox created after each dispatch, so a pool that idled out costs
     each next turn the creation latency until it warms again.
 
-    Model credentials: with ``use_vertex`` (default) every turn carries a one-hour Vertex
-    token minted by impersonating ``model_service_account`` (default the project's
+    Model credentials: with ``use_vertex`` (default) every turn that calls its model through
+    Vertex (Claude Code on a Claude model; not Codex, not an ``openrouter/`` model) carries a
+    one-hour Vertex token minted by impersonating ``model_service_account`` (default the project's
     ``harness-run-model@``, a predict-only account ``harness-run-gcp-setup`` creates; the deployer and
     every client need ``roles/iam.serviceAccountTokenCreator`` on it). The sandbox has no
     Google identity of its own. ``use_vertex=False`` is API-key mode: pass
@@ -669,6 +765,9 @@ class SandboxSession:
         self._refresh_stop: threading.Event | None = None  # stops the GCS token refresher
         self._gcs_token_expiry: str | None = None
         self._model_token_expiry: Any = None  # when the turn's model access ends
+        # Whether the current turn was given a model token: True/False for a turn started
+        # here (``_mint_tokens``), None for an adopted one, whose worker is asked instead.
+        self._turn_has_model_token: bool | None = None
         self._session_config = config
         self._session_config_uri: str | None = None
         self._session_config_resolved = config_resolved
@@ -866,12 +965,17 @@ class SandboxSession:
 
     # -- credentials for the turn -------------------------------------------------
 
-    def _mint_tokens(self, turn_id: str) -> tuple[str, dict[str, str], dict[str, Any] | None]:
+    def _mint_tokens(
+        self, turn_id: str, spec: AgentSpec | None = None,
+    ) -> tuple[str, dict[str, str], dict[str, Any] | None]:
         """Mint the run's GCS token and model token; start refreshing both while the run lives.
 
         Returns ``(gcs_token, model_env, model_token)`` — the env routes Claude Code to
         Vertex, the token (``model_token.token_record``) is what the worker's metadata
-        server serves; ``None`` on an API-key engine. Minting failures raise with the fix
+        server serves. Both are empty on an API-key engine, and for a turn whose effective
+        ``spec`` (default: the session's) does not call its model through Vertex
+        (``model_calls_use_vertex``): the agent's shell can use whatever the turn is given,
+        so a turn gets a model token only when it needs one. Minting failures raise with the fix
         spelled out: running a turn without the GCS token would leave the worker no way to
         write its record, and without a model token no way to call the model.
         """
@@ -894,7 +998,14 @@ class SandboxSession:
 
         model_env: dict[str, str] = {}
         model_token: dict[str, Any] | None = None
-        if engine._use_vertex:
+        from ...harness import model_calls_use_vertex
+
+        self._turn_has_model_token = False
+        if spec is None:
+            spec = self._client_spec()
+        # A handle rebuilt without its deploy record knows no harness (``_fallback_spec``):
+        # send the token then, and let the worker, which holds the baked spec, decide.
+        if engine._use_vertex and (not spec.harness or model_calls_use_vertex(spec)):
             from .model_token import vertex_model_env
 
             if not engine._model_service_account or not engine._project:
@@ -905,6 +1016,7 @@ class SandboxSession:
                 )
             model_token = self._mint_model_token()
             model_env = vertex_model_env(engine._project, engine._vertex_region)
+            self._turn_has_model_token = True
 
         self._start_refresh()
         return token, model_env, model_token
@@ -928,13 +1040,17 @@ class SandboxSession:
     def _refresh_model_token(self) -> bool:
         """Mint a fresh model token and hand it to the running turn's worker (``/token``).
 
-        ``True`` when there is nothing to retry: an API-key engine, no worker yet (the turn is
-        still being dispatched with a token minutes old), or the worker took it — also when
-        it *refused* it (the turn ended, or runs without a token). ``False`` on a transport
-        failure, so the refresher tries again soon.
+        ``True`` when there is nothing to retry: an API-key engine, a turn that was given no
+        model token, no worker yet (the turn is still being dispatched with a token minutes
+        old), or the worker took it — also when it *refused* it (the turn ended, or runs
+        without a token). ``False`` on a transport failure, so the refresher tries again soon.
+
+        An adopted turn was started elsewhere, so whether it carries a token is the worker's
+        to say: the first push asks, and a worker that answers ``no_model_token`` is not
+        sent another (nor is one minted). The refused token never enters the sandbox's turn.
         """
         engine = self._engine
-        if not engine._use_vertex:
+        if not engine._use_vertex or self._turn_has_model_token is False:
             return True
         sandbox, turn_id = self._sandbox, self._turn_id
         if sandbox is None or turn_id is None:
@@ -947,7 +1063,9 @@ class SandboxSession:
         except Exception:  # noqa: BLE001 — IAM or the proxy: the worker keeps its current token
             logger.warning("model token refresh for %s failed; retrying", self._session_id, exc_info=True)
             return False
-        if not resp.get("ok"):
+        if resp.get("no_model_token"):
+            self._turn_has_model_token = False  # the turn runs without one: stop minting
+        elif not resp.get("ok"):
             logger.warning("worker refused the refreshed model token for %s: %s",
                            self._session_id, resp.get("error"))
         return True
@@ -1064,7 +1182,7 @@ class SandboxSession:
         turn_id = uuid.uuid4().hex
         self._resolve_session_config()
         client_spec = self._client_spec(turn_config)  # validates the overlay before anything else
-        gcs_token, model_env, model_token = self._mint_tokens(turn_id)
+        gcs_token, model_env, model_token = self._mint_tokens(turn_id, client_spec)
         turn_config_dict = turn_config.to_dict() if turn_config is not None and turn_config.set_fields() else None
         turn_config_uri = None
         if turn_config_dict:
@@ -1407,6 +1525,7 @@ class SandboxSession:
         self._control_ready = control_ready
         self._drop_pending_control()
         self._adopted = True
+        self._turn_has_model_token = None  # started elsewhere: the worker knows (``_refresh_model_token``)
         self._start_refresh()
         events_uri = f"{engine._output_bucket}/events"
         store_kwargs = engine._gcs_store_kwargs()
@@ -1996,8 +2115,22 @@ class SandboxEngine:
         return session
 
     def get_session(self, session_id: str) -> SandboxSession:
-        """Re-attach to an existing session by id (poll / continue). Takes NO config on purpose."""
-        return self._sessions.get(session_id) or SandboxSession(self, session_id, config_resolved=False)
+        """Re-attach to an existing session by id (poll / continue). Takes NO config on purpose.
+
+        ``session_id`` must be an id :meth:`start_session` issued (a canonical UUID): the
+        run's storage token is scoped by object-name prefixes built from the id, and an
+        arbitrary id could be a prefix of another session's.
+        """
+        known = self._sessions.get(session_id)
+        if known is not None:
+            return known
+        try:
+            canonical = str(uuid.UUID(session_id))
+        except (ValueError, TypeError, AttributeError):
+            canonical = None
+        if canonical is None or canonical != session_id:
+            raise ValueError("session_id must be a session id issued by start_session (a canonical UUID)")
+        return SandboxSession(self, session_id, config_resolved=False)
 
     def list_sessions(self) -> list[dict]:
         """Sessions recorded under the output bucket (the event mirror), newest first.

@@ -102,8 +102,8 @@ def test_gemini_prices_resolve_from_litellm_gemini_key(monkeypatch):
 
 
 def test_gemini_builtin_fallback_prices():
-    for model, out in (("gemini-4-neon", 15.0), ("gemini-4-carbon", 10.0),
-                       ("gemini-4-argon", 10.0), ("gemini-4-hydrogen", 7.5)):
+    for model, out in (("gemini-4-neon", 15.0), ("gemini-4-carbon", 20.0), ("gemini-4-argon", 20.0),
+                       ("gemini-4-hydrogen", 7.5), ("gemini-helium", 7.5)):
         price = pricing.model_price(model)
         assert price.source == "builtin" and price.long_context is None
         assert price.output_per_token * 1e6 == pytest.approx(out)

@@ -361,8 +361,8 @@ These are facts measured live. The library encodes them so consumers inherit the
   the worker streams every surfaced event into small JSONL batch objects under `events/<sid>/` with the
   run-scoped token (~0.5 s cadence; a terminal `result` flushes immediately) — what `Session.history()`
   reads and the client's **fallback stream** when the sandbox stops answering (delivered events are
-  skipped; a sandbox that is gone and left no terminal record ends the run with an explained
-  `sandbox_unreachable` result after a 30 s grace).
+  skipped; a sandbox that is gone or whose worker restarted, and left no terminal record, ends the run
+  with an explained `sandbox_unreachable` result after a 30 s grace).
 - **No Cloud Logging, no Cloud Trace.** The sandbox has no logging identity, and one record is enough: the
   mirror holds every event of every turn, and the TESTING.md debugging recipes read it.
 - **CPU / memory come from inside the sandbox** (`resources.py`): the platform exposes nothing about a
@@ -372,24 +372,31 @@ These are facts measured live. The library encodes them so consumers inherit the
   rows; `Session.resource_samples()` reads them back, `history()` skips them unless asked), emits one
   visible **memory-pressure status event** the first time usage crosses the pressure fraction, and stamps
   the peak, the limit and the CPU time into the terminal result (`RunResult.resources`). An OOM shows up
-  as the worker going unreachable mid-turn, with the last sample at most one interval before death.
+  as the worker going unreachable mid-turn, or coming back without the turn, with the last sample at
+  most one interval before death.
 
 **Failure semantics (the client owns liveness; there are no platform retries)**
-- **A sandbox that stops answering** — the proxy fails `DIRECT_MAX_FAILURES` polls in a row, or the
-  platform says it is gone (TTL, OOM, deleted elsewhere) — switches the stream to the mirror tail; a gone
-  sandbox that left no terminal record ends the run with an explained `sandbox_unreachable` error result
-  after a 30 s grace. **A dispatch that no sandbox takes** (three attempts, moving on only from a sandbox
-  that definitely never accepted the turn — gone before the call reached it, or refusing — and deleting it)
-  ends the run with `dispatch_failed`. **A `/turn` call whose answer was lost** (proxy timeout, 5xx) may
-  hide an acceptance — the worker answers as soon as the turn's thread runs — so it is settled with the
-  *same* sandbox first: acceptance is idempotent per turn id, the worker re-acknowledges a turn it knows,
-  and only a definitive refusal moves on. When that sandbox cannot be asked any more (vanished, or silent
-  for `DISPATCH_RECONCILE_S`), the run ends with `dispatch_uncertain` naming the sandbox, which is deleted
-  (stopping whatever it started). Neither hangs, and a turn is never replayed on a second sandbox while the
-  first may be running it. **The terminal result is durable before it is visible**: the worker writes it
-  to the mirror (awaited, bounded) before serving it on `/events`, so the client deletes the sandbox only
-  once the record holds the result; when that write fails (dead run-scoped token, storage outage) the
-  live copy carries `mirror: "failed"` and the client writes the line itself, before the delete.
+- **A sandbox that stops answering** — the proxy fails `DIRECT_MAX_FAILURES` polls in a row, the platform
+  says it is gone (TTL, OOM, deleted elsewhere), or its worker answers without knowing the turn (it
+  restarted: an OOM usually looks like this, the platform bringing the container back empty) — switches
+  the stream to the mirror tail; a lost turn (gone or restarted) that left no terminal record ends the run
+  with an explained `sandbox_unreachable` error result after a 30 s grace. A sandbox that only stops
+  answering is asked again every `UNANSWERED_PROBE_S` (a minute) during the tail and ends the run the same
+  way once it turns out lost or done with the turn (a failed terminal mirror write), or after
+  `UNANSWERED_MAX_S` (ten minutes) with neither an answer nor a new mirror write (the resource samples
+  land every 20 s, so a proxy outage alone does not end a live turn). **A dispatch that no sandbox takes**
+  (three attempts, moving on only from a sandbox that definitely never accepted the turn — gone before the
+  call reached it, or refusing — and deleting it) ends the run with `dispatch_failed`. **A `/turn` call
+  whose answer was lost** (proxy timeout, 5xx) may hide an acceptance — the worker answers as soon as the
+  turn's thread runs — so it is settled with the *same* sandbox first: acceptance is idempotent per turn
+  id, the worker re-acknowledges a turn it knows, and only a definitive refusal moves on. When that
+  sandbox cannot be asked any more (vanished, or silent for `DISPATCH_RECONCILE_S`), the run ends with
+  `dispatch_uncertain` naming the sandbox, which is deleted (stopping whatever it started). Neither hangs,
+  and a turn is never replayed on a second sandbox while the first may be running it. **The terminal
+  result is durable before it is visible**: the worker writes it to the mirror (awaited, bounded) before
+  serving it on `/events`, so the client deletes the sandbox only once the record holds the result; when
+  that write fails (dead run-scoped token, storage outage) the live copy carries `mirror: "failed"` and
+  the client writes the line itself, before the delete.
 - **`interrupt()`** posts `stop` to `/control` and waits for the harness's normal end of turn (checkpoint,
   `INTERRUPTED` result); the fallback — no `control_ready` yet, or no answer within the timeout — cancels the
   driver and **deletes the sandbox**, which is the cancel (and stops the billing). A hand-over still in
@@ -498,10 +505,16 @@ These are facts measured live. The library encodes them so consumers inherit the
   the resolved skills flat under `/opt/toolkit/skills` with their provenance record (none when the spec
   resolves skills at session start); the spec at `/opt/toolkit/spec.json`; a non-root
   `agent` user (uid 1000; the sandbox requires non-root); `/workspace`; the worker as `CMD` on port 8080.
-- **The tag is a content digest** of the whole build context, so an unchanged spec from an unchanged
-  toolkit skips the build (`docker manifest inspect`) and a deploy whose image and resources match the
-  newest template is a no-op. Docker CLI + a registry login are the deploy's prerequisites; the platform
-  does not build for us.
+- **The context's modes are normalized** (directories 0755, files 0644, or 0755 when owner-executable):
+  `COPY` keeps them, the worker runs as `agent` while root owns the files, and a deploying venv or context
+  made under a restrictive umask (077; uv's cache keeps a wheel unpacked that way for later venvs) would
+  otherwise give an image whose worker cannot import itself — which the platform reports only as a create
+  ending INTERNAL after many minutes. After the local build, before the push, the deploy runs the image as
+  its user to read every toolkit file and import the worker, so a broken image fails the deploy instead.
+- **The tag is a content digest** of the whole build context, file modes included, so an unchanged spec from
+  an unchanged toolkit skips the build (`docker manifest inspect`) and a deploy whose image and resources
+  match the newest template is a no-op. Docker CLI + a registry login are the deploy's prerequisites; the
+  platform does not build for us.
 - **Template**: the image, `ports=[8080]`, `resources` requests = limits = `resource_limits` (default
   4 CPU / 4 GiB; the platform refuses more than 8 vCPU; 16 GiB verified), `egress_control_config.internet_access`.
   `customContainerSpec` carries only `imageUri` — no command, args or env — so everything per run arrives
@@ -565,7 +578,9 @@ Each is a `typing.Protocol`; concrete adapters ship for prod (GCP) and dev (loca
 - **`CodexHarness`** (OpenAI Codex binding, `openai-codex` SDK) — one `AsyncCodex` app-server per run,
   against a per-job `CODEX_HOME` (auth.json, rollouts — bookkeeping level, beside the workspace).
   OpenAI models are called **directly** (no Vertex path): the `OPENAI_API_KEY` travels as a
-  per-invocation secret, is routed to `codex login` and excluded from the agent's env/shell. Spec
+  per-invocation secret and stays in the harness process — Codex is logged in with a per-run token
+  for a localhost proxy (`_openai_proxy`) that swaps in the key — and is excluded from the agent's
+  env/shell. Spec
   translation: `permission_mode` → sandbox+approval (bypassPermissions = full access + never ask;
   default = workspace-write + Codex's auto-reviewer so headless runs never block); `system_prompt`
   str → `base_instructions`, `SystemPrompt.append` → `developer_instructions`; skills → staged into
@@ -861,7 +876,8 @@ it is off the hot path, and `deploy` does not block on it.
   the token object under the run's prefix), and the **model token**. Nothing is persisted by the platform.
   Session/turn configs are written to GCS by the client for the 30-day post-mortem record, but the worker
   never reads them from there.
-- **Model credentials.** The sandbox has no Google identity, so the model token is ours to provide. The
+- **Model credentials.** The sandbox has no Google identity, so the model token is ours to provide, and
+  only to a turn whose model call goes to Vertex (`harness.model_calls_use_vertex`; the worker re-checks). The
   client mints it by impersonating a **predict-only service account** (the `harnessRunPredict` custom
   role; the client needs `serviceAccountTokenCreator` on it) with a 1 h lifetime and re-pushes a fresh one
   over `/token` every 25 minutes for as long as it holds the running turn. The worker serves it from a

@@ -38,8 +38,43 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 ## Unreleased
 
+### Fixed
+
+- **A sandbox whose worker died mid-turn ends the run within minutes, not an hour.** When an OOM
+  kills the worker, the platform restarts its container, the sandbox answers again with a worker
+  that knows no turn, and the client tailed the event mirror for up to an hour
+  (`mirror_max_wait_s`) before giving up. Now a worker that answers without knowing the turn
+  ends the run like a gone sandbox: the mirror gets `GONE_GRACE_S` (30 s) to show a result
+  flushed just before, then the run ends with `sandbox_unreachable`, saying the worker
+  restarted. A sandbox that only stops answering is asked again every minute while the mirror is
+  tailed, and the run ends the same way once it turns out gone, restarted or done with the turn
+  (its result never reached the mirror), or after ten minutes with neither an answer nor a new
+  write to its event mirror (the worker's resource samples land every 20 s, so a proxy outage
+  alone does not end a live turn). Client-side only: takes effect when the client is upgraded,
+  no redeploy needed. ([#21])
+- **`sandbox.deploy` builds a working image under a restrictive umask.** The build context kept
+  the modes of the installed `harness_run` package and the umask of the deploying process, and
+  the image's worker runs as a non-root user while root owns the copied files. Under umask 077
+  (also inherited later through uv's cache, which keeps a wheel unpacked that way), the worker
+  could not import itself. Every sandbox create then ran for many minutes and ended with
+  *Error retrieving sandbox*. The build context is now world-readable (directories 0755,
+  files 0644, or 0755 when executable), and the image tag covers file modes, so the first
+  deploy after the upgrade builds a new image and cannot reuse a broken one with the same
+  contents. Before the push, the deploy runs the new image once as its user and fails with
+  the error when the worker cannot load. Every spec gets a new image tag with this release,
+  so each engine's next deploy rebuilds once. Client-side: takes effect at the next deploy.
+  ([#22])
+
+[#21]: https://github.com/zytedata/harness-run/pull/21
+[#22]: https://github.com/zytedata/harness-run/pull/22
+
+## 0.5.0 — 2026-12-01
+
 ### Backwards-incompatible
 
+- **`get_session()` on a sandbox engine accepts only ids `start_session()` issued.** Anything
+  that is not a canonical UUID now raises `ValueError`. Update notes: none if you pass back the
+  `session_id` of a session the library started; a hand-made id was never supported. ([#19])
 - `harness_run.skills.provision()` returns a `StagedSkills` (`names`, `sources`) instead of
   the list of staged skill names, so the names come back as `.names`. A caller that iterated the
   return value (`for name in provision(...)`) reads `provision(...).names` now. ([#11])
@@ -58,6 +93,9 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
   fallback table), checkpoint/resume, interrupt and steering are supported; `permission_mode`
   other than `bypassPermissions`, tool allow/deny lists and hooks are rejected. See
   [Harnesses and models](docs/harnesses-and-models.md#antigravity). ([#14])
+- Built-in fallback prices (used when LiteLLM's table cannot be read) for `gpt-6.3-astra` and
+  `gpt-6.2-astra`, with their long-context rates, and for `gemini-helium`; the `gemini-4-carbon` and
+  `gemini-4-argon` rows carry the rate in force since 2026-12-01.
 - Skills can be resolved at session start instead of being baked into the sandbox image:
   `AgentSpec(skills_resolution="session")` bakes no skills, and every session's first turn resolves the
   effective sources (the spec's, or a `SessionConfig(skills=...)` override) on the worker, so a push to
@@ -87,13 +125,49 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
   sandbox. Returns `False`, changing nothing, when there is no turn to leave (including while the
   turn is still being handed to a sandbox); `local` sessions always return `False`, since a local
   turn ends with its process. ([#5])
+- Python 3.14 and 3.15 are supported and covered by CI. `requires-python` is unchanged (`>=3.12`);
+  the new versions are now advertised in the package classifiers and run in the test matrix. This
+  is the client-side range only — the sandbox engine image and the local `packages` venv still
+  pin the engine contract's Python 3.12. ([#17])
 
 [#1]: https://github.com/zytedata/harness-run/issues/1
 [#3]: https://github.com/zytedata/harness-run/pull/3
 [#5]: https://github.com/zytedata/harness-run/pull/5
+[#17]: https://github.com/zytedata/harness-run/pull/17
 
 ### Changed
 
+- **The sandbox worker no longer imports from its working directory.** The image started the
+  worker with `python -m` in the workspace root, which the agent can write, so a module written
+  there could be loaded by the worker. The image now starts it with `python -P`. Redeploy the
+  engine to pick this up. ([#19])
+- **The run's storage token no longer covers the session and turn config records.** The client
+  writes `session-config/` and `turn-config/` with its own credentials and the worker never
+  read them, so a turn can no longer change the config a re-attached session sends with its
+  next turn. ([#19])
+- **The Codex harness no longer gives the `OPENAI_API_KEY` to the CLI.** Codex keeps the key it
+  is logged in with in `CODEX_HOME/auth.json`, which the agent's shell could read. Model calls
+  now go through a local proxy the library runs for the turn: the key stays in the calling
+  process and Codex is logged in with a random per-run token that is useless once the turn ends.
+  The proxy serves only the endpoints Codex needs for a turn. A spec whose `codex_config` sets
+  `openai_base_url` or `model_provider` is left alone and logs in with the key as before.
+  Pass the key on every turn: a turn with no `OPENAI_API_KEY` now fails even when an earlier
+  turn of the same session had one. See
+  [Secrets and security](docs/secrets-and-security.md). ([#15])
+- **The sandbox worker marks itself non-dumpable at startup.** The worker holds the secrets a
+  turn does not give the agent, and the two run as the same user. The sandbox already refuses
+  the agent's shell the worker's memory (it may inspect only its own descendants); the flag
+  keeps that true without relying on the platform setting and also closes the worker's
+  `/proc/<pid>/environ` and `maps`. `/health` reports the flag as `dumpable`. Takes effect on
+  the next `deploy`. ([#15])
+- **A turn gets the Vertex model token only when its model call goes to Vertex.** On a Vertex
+  engine every turn used to be given the hourly model token and the Vertex environment,
+  including turns on the `codex` harness and on `openrouter/` models, which never use them.
+  The agent's shell could fetch that token and call Claude models on the project for up to an
+  hour. Now the client mints and refreshes the token only for a turn whose effective harness and
+  model call Claude through Vertex, and the worker drops one sent to any other turn. The worker
+  half takes effect on the next `deploy`; the client half as soon as the client is upgraded. See
+  [Secrets and security](docs/secrets-and-security.md). ([#18])
 - The bundled harness CLIs move to their current releases: `openai-codex` 0.170.0 (codex-cli
   0.170.0) and `claude-agent-sdk` 0.2.184 (Claude Code 2.1.327), in the `local` extra, the dev
   group and the sandbox image's requirements. These versions know the models released through
@@ -103,6 +177,9 @@ TestPyPI never accepts the same version twice, so a second rehearsal needs a ver
 
 [#6]: https://github.com/zytedata/harness-run/pull/6
 [#12]: https://github.com/zytedata/harness-run/pull/12
+[#15]: https://github.com/zytedata/harness-run/pull/15
+[#18]: https://github.com/zytedata/harness-run/pull/18
+[#19]: https://github.com/zytedata/harness-run/pull/19
 
 ### Fixed
 
